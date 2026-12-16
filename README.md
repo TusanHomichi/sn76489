@@ -67,6 +67,8 @@ resampler at the exact same phase. For real-time use, build with optimizations.
 | Master-clock stepping | `advance_master_clocks(clocks, on_sample)` |
 | Native tick output (`clock / 16`), 16-bit, or per-channel | `clock_native_sample()`, `clock_sample_i16()`, `clock_native_channels()` |
 | Anti-aliased resampled frames (`f32` or `i16`) | `render_stereo_f32(rate_hz, &mut frames)` or `render_stereo_i16(...)` |
+| Additive mixing into an existing stereo buffer | `mix_stereo_f32(rate_hz, gain, &mut frames)` or `mix_stereo_i16(...)` |
+| Optional DC-blocking & console analog LPFs | `with_output_filter(OutputFilter::DcBlock)` / `MegaDriveModel1` / `MegaDriveModel2` |
 | Host channel muting & inspection | `set_channel_muted(ch, muted)`, `tone_state(ch)`, `noise_state()` |
 | Deterministic binary save states | `save_state()` / `save_state_into(&mut buf)` and `load_state(&buf)` |
 | A different master clock (e.g. PAL) | `Sn76489::new(variant).with_master_clock(hz)` |
