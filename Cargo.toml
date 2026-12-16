@@ -1,0 +1,27 @@
+[package]
+name = "sn76489"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/TusanHomichi/sn76489"
+readme = "README.md"
+exclude = ["/.github/", "/.gitattributes", "/.gitignore"]
+description = "A dependency-free, no_std Rust emulator of the TI SN76489 and Sega VDP/Game Gear PSG sound chips"
+keywords = ["sn76489", "psg", "sega", "chiptune", "emulator"]
+categories = ["multimedia::audio", "emulators", "no-std"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

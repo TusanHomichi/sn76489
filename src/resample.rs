@@ -1,0 +1,226 @@
+//! Exact-fraction resampling from the PSG native tick rate (`clock / 16`,
+//! ~223.7 kHz on NTSC) to a host audio sample rate.
+//!
+//! Because the PSG native rate is roughly 4.6× higher than 48 kHz, naive point
+//! sampling aliases square-wave harmonics and high-frequency noise severely.
+//! [`ResampleMode::Average`] (the default) integrates the exact weighted
+//! average of every native tick spanning each host sample window, suppressing
+//! ultrasonic aliasing with zero drift and exact chunk independence.
+
+/// Full scale of the native stereo output (`4 × 2047` fits `±8192`).
+pub(crate) const NATIVE_FULL_SCALE: f64 = 8192.0;
+
+/// Resampling strategy used by [`crate::Sn76489::render_stereo_f32`] and
+/// [`crate::Sn76489::render_stereo_i16`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ResampleMode {
+    /// Exact boxcar integration across each host sample window (default).
+    /// Eliminates aliasing from ultrasonic square waves and noise ticks.
+    #[default]
+    Average,
+    /// Point-sampled nearest tick (zero averaging latency).
+    Nearest,
+}
+
+/// Resampler state tracking fractional position over `16 × rate_hz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Resampler {
+    pub(crate) mode: ResampleMode,
+    /// Host rate `remaining` is scaled to, or `0` before first render.
+    pub(crate) rate_hz: u32,
+    /// Current native tick held across a frame boundary.
+    pub(crate) current: [i32; 2],
+    /// Remaining unconsumed fraction of `current` (in `1 / (16 × rate_hz)` ticks).
+    pub(crate) remaining: u64,
+}
+
+impl Default for Resampler {
+    fn default() -> Self {
+        Self::new(ResampleMode::Average)
+    }
+}
+
+impl Resampler {
+    pub(crate) fn new(mode: ResampleMode) -> Self {
+        Self {
+            mode,
+            rate_hz: 0,
+            current: [0, 0],
+            remaining: 0,
+        }
+    }
+
+    pub(crate) fn render_f32(
+        &mut self,
+        master_clock_hz: u32,
+        rate_hz: u32,
+        out: &mut [[f32; 2]],
+        mut native: impl FnMut() -> [i32; 2],
+    ) {
+        self.prepare(rate_hz, &mut native);
+        let denom = denominator_for(rate_hz);
+        let step = u64::from(master_clock_hz);
+        for frame in out {
+            *frame = self.next_frame(step, denom, &mut native);
+        }
+    }
+
+    pub(crate) fn render_i16(
+        &mut self,
+        master_clock_hz: u32,
+        rate_hz: u32,
+        out: &mut [[i16; 2]],
+        mut native: impl FnMut() -> [i32; 2],
+    ) {
+        self.prepare(rate_hz, &mut native);
+        let denom = denominator_for(rate_hz);
+        let step = u64::from(master_clock_hz);
+        for frame in out {
+            let [l, r] = self.next_frame(step, denom, &mut native);
+            *frame = [f32_to_i16(l), f32_to_i16(r)];
+        }
+    }
+
+    fn prepare(&mut self, rate_hz: u32, native: &mut impl FnMut() -> [i32; 2]) {
+        assert!(rate_hz > 0, "the output sample rate must be positive");
+        let denom = denominator_for(rate_hz);
+        if self.rate_hz == 0 {
+            self.current = native();
+            self.remaining = denom;
+        } else if self.rate_hz != rate_hz {
+            let old_denom = denominator_for(self.rate_hz);
+            let rescaled = (u128::from(self.remaining) * u128::from(denom)) / u128::from(old_denom);
+            self.remaining = u64::try_from(rescaled)
+                .expect("rescaled remaining fits u64")
+                .min(denom);
+        }
+        self.rate_hz = rate_hz;
+    }
+
+    fn next_frame(
+        &mut self,
+        step: u64,
+        denom: u64,
+        native: &mut impl FnMut() -> [i32; 2],
+    ) -> [f32; 2] {
+        match self.mode {
+            ResampleMode::Average => self.next_average(step, denom, native),
+            ResampleMode::Nearest => self.next_nearest(step, denom, native),
+        }
+    }
+
+    fn next_average(
+        &mut self,
+        step: u64,
+        denom: u64,
+        native: &mut impl FnMut() -> [i32; 2],
+    ) -> [f32; 2] {
+        let mut need = step;
+        let mut acc_l: i128 = 0;
+        let mut acc_r: i128 = 0;
+
+        if self.remaining > 0 {
+            let take = need.min(self.remaining);
+            acc_l += i128::from(self.current[0]) * i128::from(take);
+            acc_r += i128::from(self.current[1]) * i128::from(take);
+            self.remaining -= take;
+            need -= take;
+        }
+
+        while need > 0 {
+            self.current = native();
+            let take = need.min(denom);
+            acc_l += i128::from(self.current[0]) * i128::from(take);
+            acc_r += i128::from(self.current[1]) * i128::from(take);
+            self.remaining = denom - take;
+            need -= take;
+        }
+
+        let scale = step as f64 * NATIVE_FULL_SCALE;
+        [(acc_l as f64 / scale) as f32, (acc_r as f64 / scale) as f32]
+    }
+
+    fn next_nearest(
+        &mut self,
+        step: u64,
+        denom: u64,
+        native: &mut impl FnMut() -> [i32; 2],
+    ) -> [f32; 2] {
+        let out = [
+            (f64::from(self.current[0]) / NATIVE_FULL_SCALE) as f32,
+            (f64::from(self.current[1]) / NATIVE_FULL_SCALE) as f32,
+        ];
+        let mut need = step;
+        if self.remaining > 0 {
+            let take = need.min(self.remaining);
+            self.remaining -= take;
+            need -= take;
+        }
+        while need > 0 {
+            self.current = native();
+            let take = need.min(denom);
+            self.remaining = denom - take;
+            need -= take;
+        }
+        out
+    }
+}
+
+fn denominator_for(rate_hz: u32) -> u64 {
+    u64::from(crate::MASTER_CLOCKS_PER_TICK) * u64::from(rate_hz)
+}
+
+fn f32_to_i16(sample: f32) -> i16 {
+    let scaled = f64::from(sample) * 32768.0;
+    let rounded = if scaled >= 0.0 {
+        scaled + 0.5
+    } else {
+        scaled - 0.5
+    };
+    rounded.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn average_mode_preserves_dc_and_suppresses_nyquist_alternation() {
+        let mut dc = Resampler::new(ResampleMode::Average);
+        let mut out = [[0.0; 2]; 32];
+        dc.render_f32(3_579_545, 48_000, &mut out, || [2047, -1024]);
+        for frame in out {
+            assert!((frame[0] - 2047.0 / 8192.0).abs() < 1e-6);
+            assert!((frame[1] + 1024.0 / 8192.0).abs() < 1e-6);
+        }
+
+        // Native Nyquist alternation (+2047 / -2047 every tick, ~111.86 kHz)
+        // integrates down to a tiny residual instead of full-scale aliasing.
+        let mut flip = false;
+        let mut avg = Resampler::new(ResampleMode::Average);
+        let mut avg_out = [[0.0; 2]; 128];
+        avg.render_f32(3_579_545, 48_000, &mut avg_out, || {
+            flip = !flip;
+            let v = if flip { 2047 } else { -2047 };
+            [v, v]
+        });
+        let peak = avg_out.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+        assert!(peak < 0.06, "boxcar peak {peak} vs raw 0.25");
+    }
+
+    #[test]
+    fn matching_rate_passes_native_ticks_through_exactly() {
+        let mut resampler = Resampler::new(ResampleMode::Average);
+        let mut val = 0;
+        let mut out = [[0.0; 2]; 4];
+        resampler.render_f32(16 * 1000, 1000, &mut out, || {
+            val += 100;
+            [val, -val]
+        });
+        let expected: Vec<[f32; 2]> = [100, 200, 300, 400]
+            .into_iter()
+            .map(|v| [v as f32 / 8192.0, -v as f32 / 8192.0])
+            .collect();
+        assert_eq!(out.to_vec(), expected);
+    }
+}
