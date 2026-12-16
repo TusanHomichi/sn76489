@@ -1,6 +1,8 @@
 # sn76489
 
 [![CI](https://github.com/TusanHomichi/sn76489/actions/workflows/ci.yml/badge.svg)](https://github.com/TusanHomichi/sn76489/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/sn76489.svg)](https://crates.io/crates/sn76489)
+[![docs.rs](https://docs.rs/sn76489/badge.svg)](https://docs.rs/sn76489)
 
 A dependency-free, `#![no_std]` Rust emulator of the Texas Instruments
 SN76489 / SN76494, Sega VDP / Game Gear, and Tandy NCR 8496 Programmable
@@ -39,11 +41,8 @@ create a new file and refuse to overwrite an existing one.
 ## Use it in a Rust project
 
 ```sh
-cargo add sn76489 --git https://github.com/TusanHomichi/sn76489
+cargo add sn76489
 ```
-
-Cargo records the selected revision in your lockfile. Use `--rev <commit>`
-to request a specific revision.
 
 ```rust
 use sn76489::{ChipVariant, Sn76489};

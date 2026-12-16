@@ -4,6 +4,8 @@ All notable changes to `sn76489` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added
 - `ResampleMode::BandLimited` (now default): event-driven 64-phase (16,384 interpolated sub-phases), 16-tap Blackman-windowed-sinc BLEP resampler (`src/resample_blep.rs`) with exact `i64` zero-drift integration (>70 dB alias rejection, flat passband, sub-tick register write tracking, zero heap allocation).
 - `OutputPolarity` (`Bipolar` default, `Unipolar` real-silicon `0..+level` DAC enabling ultrasonic `period = 1` volume-register PCM playback), configured via `with_output_polarity` / `set_output_polarity` / `output_polarity`.

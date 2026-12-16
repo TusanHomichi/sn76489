@@ -1,10 +1,11 @@
 [package]
 name = "sn76489"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/TusanHomichi/sn76489"
+documentation = "https://docs.rs/sn76489"
 readme = "README.md"
 exclude = ["/.github/", "/.gitattributes", "/.gitignore"]
 description = "A dependency-free, no_std Rust emulator of the TI SN76489 and Sega VDP/Game Gear PSG sound chips"
