@@ -1,5 +1,7 @@
 # sn76489
 
+[![CI](https://github.com/TusanHomichi/sn76489/actions/workflows/ci.yml/badge.svg)](https://github.com/TusanHomichi/sn76489/actions/workflows/ci.yml)
+
 A dependency-free, `#![no_std]` Rust emulator of the Texas Instruments
 SN76489 and Sega VDP / Game Gear Programmable Sound Generator (PSG).
 
@@ -21,12 +23,25 @@ render an uncompressed SMS/Game Gear/Mega Drive PSG [`.vgm` file](examples/vgm.r
 or run the [throughput benchmark](examples/bench.rs):
 
 ```sh
+git clone https://github.com/TusanHomichi/sn76489.git
+cd sn76489
 cargo run --release --example chiptune -- chiptune.wav
 cargo run --release --example vgm -- track.vgm track.wav
 cargo run --release --example bench
 ```
 
+Open `chiptune.wav` in a player to hear a short four-channel Game Gear stereo
+phrase (bass, arpeggio and white-noise hi-hats). Both `chiptune` and `vgm`
+create a new file and refuse to overwrite an existing one.
+
 ## Use it in a Rust project
+
+```sh
+cargo add sn76489 --git https://github.com/TusanHomichi/sn76489
+```
+
+Cargo records the selected revision in your lockfile. Use `--rev <commit>`
+to request a specific revision.
 
 ```rust
 use sn76489::{ChipVariant, Sn76489};
@@ -41,6 +56,9 @@ let mut frames = [[0.0_f32; 2]; 512];
 psg.render_stereo_f32(48_000, &mut frames);
 assert!(frames.iter().any(|[l, r]| *l > 0.1 && l == r));
 ```
+
+Keep the chip between buffers. The second call continues all channels and the
+resampler at the exact same phase. For real-time use, build with optimizations.
 
 | If your host needs | Use |
 | --- | --- |
@@ -71,3 +89,9 @@ Derived strictly from public hardware documentation:
 - Maxim's *SN76489 Notes* (SMS Power!): Sega 16-bit (`0x0009`) vs. TI 15-bit
   (`0x0003`) LFSR taps and reset seeds, period `0` behavior on Sega VDP vs.
   TI silicon, and Game Gear stereo port `$06`.
+
+## Contribute
+
+Bug reports, hardware measurements, tests and patches are welcome. See
+[Contributing](CONTRIBUTING.md) for the test commands and clean-room rules,
+or run `cargo doc --no-deps --open` for the API.

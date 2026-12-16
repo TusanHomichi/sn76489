@@ -1,6 +1,8 @@
 # Contributing to sn76489
 
 Bug reports, hardware measurements, tests and patches are welcome.
+[Open an issue](https://github.com/TusanHomichi/sn76489/issues/new) or send
+a pull request against `main`.
 
 ## Design principles
 
