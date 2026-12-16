@@ -4,11 +4,15 @@
 //! Usage:
 //! ```sh
 //! cargo run --release --example vgm -- input.vgm output.wav \
-//!     [--sega|--gg|--ti] [--filter none|dc-block|md1|md2|lp:<hz>] \
+//!     [--sega|--gg|--ti|--sn76494|--ncr8496] [--bipolar|--unipolar] \
+//!     [--band-limited|--average|--nearest] \
+//!     [--filter none|dc-block|md1|md1-va3|md2|lp:<hz>] \
 //!     [--rate 48000] [--loops 1] [--fade 0]
 //! ```
 
-use sn76489::{ChipVariant, NTSC_MASTER_CLOCK_HZ, OutputFilter, Sn76489};
+use sn76489::{
+    ChipVariant, NTSC_MASTER_CLOCK_HZ, OutputFilter, OutputPolarity, ResampleMode, Sn76489,
+};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 
@@ -59,22 +63,29 @@ fn parse_header(data: &[u8]) -> Result<VgmHeader, &'static str> {
     })
 }
 
-fn render_vgm(
-    data: &[u8],
+struct RenderConfig {
     variant: ChipVariant,
+    polarity: OutputPolarity,
+    resample_mode: ResampleMode,
     output_filter: OutputFilter,
     output_rate_hz: u32,
     loops: u32,
     fade_seconds: f64,
-) -> Result<Vec<[i16; 2]>, &'static str> {
+}
+
+fn render_vgm(data: &[u8], cfg: &RenderConfig) -> Result<Vec<[i16; 2]>, &'static str> {
     let header = parse_header(data)?;
-    let mut psg = Sn76489::new(variant)
+    let mut psg = Sn76489::new(cfg.variant)
         .with_master_clock(header.psg_clock)
-        .with_output_filter(output_filter);
+        .with_output_polarity(cfg.polarity)
+        .with_resample_mode(cfg.resample_mode)
+        .with_output_filter(cfg.output_filter);
     let mut frames: Vec<[i16; 2]> = Vec::new();
     let mut wait_rem: u64 = 0;
     let mut pos = header.data_offset;
-    let mut loops_remaining = loops.saturating_sub(1);
+    let mut loops_remaining = cfg.loops.saturating_sub(1);
+    let output_rate_hz = cfg.output_rate_hz;
+    let fade_seconds = cfg.fade_seconds;
 
     let mut render_wait = |psg: &mut Sn76489, vgm_samples: u32| {
         if vgm_samples == 0 {
@@ -183,6 +194,7 @@ fn parse_filter(spec: &str) -> Result<OutputFilter, io::Error> {
         "none" => Ok(OutputFilter::None),
         "dc-block" => Ok(OutputFilter::DcBlock),
         "md1" => Ok(OutputFilter::MegaDriveModel1),
+        "md1-va3" => Ok(OutputFilter::MegaDriveModel1Va3),
         "md2" => Ok(OutputFilter::MegaDriveModel2),
         other => {
             if let Some(hz) = other.strip_prefix("lp:")
@@ -192,7 +204,7 @@ fn parse_filter(spec: &str) -> Result<OutputFilter, io::Error> {
             }
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid --filter (expected none, dc-block, md1, md2, or lp:<hz>)",
+                "invalid --filter (expected none, dc-block, md1, md1-va3, md2, or lp:<hz>)",
             ))
         }
     }
@@ -201,7 +213,7 @@ fn parse_filter(spec: &str) -> Result<OutputFilter, io::Error> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: vgm <input.vgm> <output.wav> [--sega|--gg|--ti] [--filter none|dc-block|md1|md2|lp:<hz>] [--rate <hz>] [--loops <n>] [--fade <secs>]",
+        "usage: vgm <input.vgm> <output.wav> [--sega|--gg|--ti|--sn76494|--ncr8496] [--bipolar|--unipolar] [--band-limited|--average|--nearest] [--filter none|dc-block|md1|md1-va3|md2|lp:<hz>] [--rate <hz>] [--loops <n>] [--fade <secs>]",
     )
 }
 
@@ -210,6 +222,8 @@ fn main() -> io::Result<()> {
     let mut input = None;
     let mut output = None;
     let mut variant = ChipVariant::SegaVdp;
+    let mut polarity = OutputPolarity::Bipolar;
+    let mut resample_mode = ResampleMode::BandLimited;
     let mut output_filter = OutputFilter::None;
     let mut rate_hz = 48_000u32;
     let mut loops = 1u32;
@@ -220,6 +234,13 @@ fn main() -> io::Result<()> {
             "--sega" => variant = ChipVariant::SegaVdp,
             "--gg" => variant = ChipVariant::SegaGameGear,
             "--ti" => variant = ChipVariant::TiSn76489,
+            "--sn76494" => variant = ChipVariant::TiSn76494,
+            "--ncr8496" => variant = ChipVariant::Ncr8496,
+            "--bipolar" => polarity = OutputPolarity::Bipolar,
+            "--unipolar" => polarity = OutputPolarity::Unipolar,
+            "--band-limited" => resample_mode = ResampleMode::BandLimited,
+            "--average" => resample_mode = ResampleMode::Average,
+            "--nearest" => resample_mode = ResampleMode::Nearest,
             "--filter" => {
                 let spec = args.next().ok_or_else(usage)?;
                 output_filter = parse_filter(&spec)?;
@@ -264,8 +285,17 @@ fn main() -> io::Result<()> {
         return Err(usage());
     };
     let data = fs::read(&input)?;
-    let frames = render_vgm(&data, variant, output_filter, rate_hz, loops, fade)
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    let cfg = RenderConfig {
+        variant,
+        polarity,
+        resample_mode,
+        output_filter,
+        output_rate_hz: rate_hz,
+        loops,
+        fade_seconds: fade,
+    };
+    let frames =
+        render_vgm(&data, &cfg).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     write_wav(&output, rate_hz, &frames)
 }
 
@@ -283,15 +313,16 @@ mod tests {
         // Pan tone 0 left only (0x10), set period 254, full volume, wait 1 frame.
         vgm.extend_from_slice(&[0x4F, 0x10, 0x50, 0x8E, 0x50, 0x0F, 0x50, 0x90, 0x62, 0x66]);
 
-        let frames = render_vgm(
-            &vgm,
-            ChipVariant::SegaGameGear,
-            OutputFilter::None,
-            48_000,
-            1,
-            0.0,
-        )
-        .expect("ok");
+        let cfg = RenderConfig {
+            variant: ChipVariant::SegaGameGear,
+            polarity: OutputPolarity::Bipolar,
+            resample_mode: ResampleMode::BandLimited,
+            output_filter: OutputFilter::None,
+            output_rate_hz: 48_000,
+            loops: 1,
+            fade_seconds: 0.0,
+        };
+        let frames = render_vgm(&vgm, &cfg).expect("ok");
         assert!(frames.len() >= 700);
         assert!(frames.iter().any(|&[l, _]| l.abs() > 2000));
         assert!(frames.iter().all(|&[_, r]| r == 0), "panned left only");

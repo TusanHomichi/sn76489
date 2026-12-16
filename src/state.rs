@@ -3,17 +3,18 @@
 use core::fmt;
 
 use crate::filter::{FilterState, OutputFilter};
-use crate::resample::{ResampleMode, Resampler};
+use crate::resample::{ResampleMode, Resampler, denominator_for};
+use crate::resample_blep::{BLEP_RING, BlepState};
 use crate::{
-    ALL_CHANNELS_MASK, ChipVariant, Core, MASTER_CLOCKS_PER_TICK, NoiseChannel, Sn76489,
+    ALL_CHANNELS_MASK, CHANNEL_COUNT, ChipVariant, Core, NoiseChannel, OutputPolarity, Sn76489,
     ToneChannel,
 };
 
 const MAGIC: [u8; 4] = *b"PSG1";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 /// Exact byte length of a serialized [`Sn76489`] snapshot.
-pub const STATE_SIZE: usize = 108;
+pub const STATE_SIZE: usize = 649;
 
 /// Error returned when saving to a wrong-sized slice or loading a corrupt
 /// snapshot.
@@ -87,6 +88,10 @@ impl<'a> Writer<'a> {
         self.pos += 8;
     }
 
+    fn i64(&mut self, value: i64) {
+        self.u64(value as u64);
+    }
+
     fn f64(&mut self, value: f64) {
         self.u64(value.to_bits());
     }
@@ -150,6 +155,10 @@ impl<'a> Reader<'a> {
         u64::from_le_bytes(bytes)
     }
 
+    fn i64(&mut self) -> i64 {
+        self.u64() as i64
+    }
+
     fn f64(&mut self, field: &'static str) -> Result<f64, StateError> {
         let v = f64::from_bits(self.u64());
         if !v.is_finite() {
@@ -186,13 +195,18 @@ pub(crate) fn save_into(chip: &Sn76489, out: &mut [u8]) -> Result<(), StateError
         ChipVariant::SegaVdp => 0,
         ChipVariant::SegaGameGear => 1,
         ChipVariant::TiSn76489 => 2,
+        ChipVariant::TiSn76494 => 3,
+        ChipVariant::Ncr8496 => 4,
     };
     w.u8(variant_tag);
-    w.u8(0);
+    let flags = u8::from(core.output_polarity == OutputPolarity::Unipolar)
+        | (u8::from(core.drop_writes_while_busy) << 1);
+    w.u8(flags);
 
-    // Globals: 12 bytes
+    // Globals: 16 bytes
     w.u32(core.master_clock_hz);
     w.u32(core.master_clock_remainder);
+    w.u32(core.busy_clocks);
     w.u8(core.latched_channel);
     w.bool(core.latched_is_volume);
     w.u8(core.stereo_mask);
@@ -214,10 +228,11 @@ pub(crate) fn save_into(chip: &Sn76489, out: &mut [u8]) -> Result<(), StateError
     w.u16(core.noise.lfsr);
     w.u8(0);
 
-    // Resampler: 1 + 4 + 8 + 8 = 21 bytes
+    // Resampler: 21 + 537 = 558 bytes
     let mode_tag = match chip.resampler.mode {
-        ResampleMode::Average => 0,
-        ResampleMode::Nearest => 1,
+        ResampleMode::BandLimited => 0,
+        ResampleMode::Average => 1,
+        ResampleMode::Nearest => 2,
     };
     w.u8(mode_tag);
     w.u32(chip.resampler.rate_hz);
@@ -225,13 +240,27 @@ pub(crate) fn save_into(chip: &Sn76489, out: &mut [u8]) -> Result<(), StateError
     w.i32(chip.resampler.current[1]);
     w.u64(chip.resampler.remaining);
 
-    // Output filter: 1 + 4 + 4 + 16 + 16 = 41 bytes -> total 108 bytes
+    let blep = &chip.resampler.blep;
+    w.i32(blep.last_input[0]);
+    w.i32(blep.last_input[1]);
+    w.i64(blep.integrator[0]);
+    w.i64(blep.integrator[1]);
+    for &v in &blep.buf_l {
+        w.i64(v);
+    }
+    for &v in &blep.buf_r {
+        w.i64(v);
+    }
+    w.u8(blep.read_idx);
+
+    // Output filter: 41 bytes -> total 649 bytes
     let (filter_tag, filter_cutoff) = match chip.output_filter.kind {
         OutputFilter::None => (0u8, 0u32),
         OutputFilter::DcBlock => (1, 0),
         OutputFilter::MegaDriveModel1 => (2, 0),
-        OutputFilter::MegaDriveModel2 => (3, 0),
-        OutputFilter::LowPass { cutoff_hz } => (4, cutoff_hz),
+        OutputFilter::MegaDriveModel1Va3 => (3, 0),
+        OutputFilter::MegaDriveModel2 => (4, 0),
+        OutputFilter::LowPass { cutoff_hz } => (5, cutoff_hz),
     };
     w.u8(filter_tag);
     w.u32(filter_cutoff);
@@ -266,17 +295,32 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
         0 => ChipVariant::SegaVdp,
         1 => ChipVariant::SegaGameGear,
         2 => ChipVariant::TiSn76489,
+        3 => ChipVariant::TiSn76494,
+        4 => ChipVariant::Ncr8496,
         _ => return Err(StateError::InvalidData("chip variant")),
     };
-    let _flags = r.u8();
+    let flags = r.u8();
+    if flags & !0x03 != 0 {
+        return Err(StateError::InvalidData("header flags"));
+    }
+    let output_polarity = if flags & 0x01 != 0 {
+        OutputPolarity::Unipolar
+    } else {
+        OutputPolarity::Bipolar
+    };
+    let drop_writes_while_busy = flags & 0x02 != 0;
 
     let master_clock_hz = r.u32();
     if master_clock_hz == 0 {
         return Err(StateError::InvalidData("master_clock_hz must be positive"));
     }
     let master_clock_remainder = r.u32();
-    if master_clock_remainder >= MASTER_CLOCKS_PER_TICK {
+    if master_clock_remainder >= variant.clock_divider() {
         return Err(StateError::InvalidData("master_clock_remainder"));
+    }
+    let busy_clocks = r.u32();
+    if busy_clocks > variant.ready_clocks() {
+        return Err(StateError::InvalidData("busy_clocks"));
     }
     let latched_channel = r.u8();
     if latched_channel > 3 {
@@ -327,26 +371,67 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
     };
 
     let mode = match r.u8() {
-        0 => ResampleMode::Average,
-        1 => ResampleMode::Nearest,
+        0 => ResampleMode::BandLimited,
+        1 => ResampleMode::Average,
+        2 => ResampleMode::Nearest,
         _ => return Err(StateError::InvalidData("resample mode")),
     };
     let rate_hz = r.u32();
     let current = [r.i32(), r.i32()];
+    if current[0].unsigned_abs() > 8192 || current[1].unsigned_abs() > 8192 {
+        return Err(StateError::InvalidData("resampler current out of range"));
+    }
     let remaining = r.u64();
     if rate_hz > 0 {
-        let denom = u64::from(MASTER_CLOCKS_PER_TICK) * u64::from(rate_hz);
+        let denom = denominator_for(variant.clock_divider(), rate_hz);
         if remaining > denom {
             return Err(StateError::InvalidData("resampler remaining out of range"));
         }
     } else if remaining != 0 {
         return Err(StateError::InvalidData("unprimed resampler remaining"));
     }
+
+    const MAX_BLEP_ACC: u64 = 1u64 << 44;
+    let last_input = [r.i32(), r.i32()];
+    if last_input[0].unsigned_abs() > 8192 || last_input[1].unsigned_abs() > 8192 {
+        return Err(StateError::InvalidData("blep.last_input out of range"));
+    }
+    let integrator = [r.i64(), r.i64()];
+    if integrator[0].unsigned_abs() > MAX_BLEP_ACC || integrator[1].unsigned_abs() > MAX_BLEP_ACC {
+        return Err(StateError::InvalidData("blep.integrator out of range"));
+    }
+    let mut buf_l = [0i64; BLEP_RING];
+    for slot in &mut buf_l {
+        let v = r.i64();
+        if v.unsigned_abs() > MAX_BLEP_ACC {
+            return Err(StateError::InvalidData("blep.buf_l out of range"));
+        }
+        *slot = v;
+    }
+    let mut buf_r = [0i64; BLEP_RING];
+    for slot in &mut buf_r {
+        let v = r.i64();
+        if v.unsigned_abs() > MAX_BLEP_ACC {
+            return Err(StateError::InvalidData("blep.buf_r out of range"));
+        }
+        *slot = v;
+    }
+    let read_idx = r.u8();
+    if usize::from(read_idx) >= BLEP_RING {
+        return Err(StateError::InvalidData("blep.read_idx out of range"));
+    }
     let resampler = Resampler {
         mode,
         rate_hz,
         current,
         remaining,
+        blep: BlepState {
+            last_input,
+            integrator,
+            buf_l,
+            buf_r,
+            read_idx,
+        },
     };
 
     let filter_tag = r.u8();
@@ -355,8 +440,9 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
         0 => OutputFilter::None,
         1 => OutputFilter::DcBlock,
         2 => OutputFilter::MegaDriveModel1,
-        3 => OutputFilter::MegaDriveModel2,
-        4 => OutputFilter::LowPass {
+        3 => OutputFilter::MegaDriveModel1Va3,
+        4 => OutputFilter::MegaDriveModel2,
+        5 => OutputFilter::LowPass {
             cutoff_hz: filter_cutoff,
         },
         _ => return Err(StateError::InvalidData("output filter kind")),
@@ -364,6 +450,9 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
     let filter_rate = r.u32();
     let z1 = [r.f64("filter.z1[0]")?, r.f64("filter.z1[1]")?];
     let z2 = [r.f64("filter.z2[0]")?, r.f64("filter.z2[1]")?];
+    if z1[0].abs() > 1e6 || z1[1].abs() > 1e6 || z2[0].abs() > 1e6 || z2[1].abs() > 1e6 {
+        return Err(StateError::InvalidData("filter delay state out of range"));
+    }
     let mut output_filter = FilterState::new(filter_kind);
     output_filter.rate_hz = filter_rate;
     output_filter.z1 = z1;
@@ -374,8 +463,11 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
 
     let mut core = Core {
         variant,
+        output_polarity,
         master_clock_hz,
         master_clock_remainder,
+        busy_clocks,
+        drop_writes_while_busy,
         latched_channel,
         latched_is_volume,
         stereo_mask: if variant == ChipVariant::SegaGameGear {
@@ -386,6 +478,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
         channel_mute_mask,
         tones,
         noise,
+        ch_stereo: [[0, 0]; CHANNEL_COUNT],
         cached_stereo: [0, 0],
     };
     core.recompute_stereo_cache();

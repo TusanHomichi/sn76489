@@ -9,16 +9,16 @@ pub struct ToneState {
     pub counter: u16,
     /// 4-bit attenuation register (`0` = loudest, `15` = silent).
     pub attenuation: u8,
-    /// Current square-wave polarity (`true` = `+1`, `false` = `-1`).
+    /// Current square-wave logic state (`true` = high, `false` = low).
     pub output_high: bool,
 }
 
 /// Noise generator mode (`control` bit 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NoiseMode {
-    /// Repeating 1-bit pulse circulating through the LFSR (16-step on Sega, 15-step on TI).
+    /// Repeating 1-bit pulse circulating through the LFSR (16-step on Sega / NCR, 15-step on TI).
     Periodic,
-    /// Pseudo-random white noise driven by XOR feedback taps.
+    /// Pseudo-random white noise driven by XOR (Sega / TI) or XNOR (NCR 8496) feedback taps.
     White,
 }
 
@@ -29,12 +29,12 @@ pub struct NoiseState {
     pub mode: NoiseMode,
     /// Shift rate selector (`control` bits 1-0: `0`=/16, `1`=/32, `2`=/64, `3`=tone 2).
     pub rate: u8,
-    /// Current countdown value.
+    /// Current countdown value (for fixed rates `0..=2`).
     pub counter: u16,
     /// 4-bit attenuation register (`0` = loudest, `15` = silent).
     pub attenuation: u8,
-    /// Current LFSR register bits (16-bit on Sega, 15-bit on TI).
+    /// Current LFSR register bits (16-bit on Sega / NCR, 15-bit on TI).
     pub lfsr: u16,
-    /// Current output polarity (`lfsr & 1 != 0`).
+    /// Current logic output bit (`lfsr & 1 != 0`).
     pub output_high: bool,
 }

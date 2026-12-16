@@ -13,6 +13,9 @@ pub const DC_BLOCK_CUTOFF_HZ: u32 = 5;
 /// Cutoff frequency of [`OutputFilter::MegaDriveModel1`] (1st-order RC low-pass).
 pub const MODEL1_CUTOFF_HZ: u32 = 3_390;
 
+/// Cutoff frequency of [`OutputFilter::MegaDriveModel1Va3`] (1st-order RC low-pass).
+pub const MODEL1_VA3_CUTOFF_HZ: u32 = 2_840;
+
 /// Cutoff frequency of [`OutputFilter::MegaDriveModel2`] (2nd-order Butterworth low-pass).
 pub const MODEL2_CUTOFF_HZ: u32 = 3_390;
 
@@ -29,6 +32,8 @@ pub enum OutputFilter {
     DcBlock,
     /// Mega Drive Model 1 1st-order RC low-pass filter (~3.39 kHz).
     MegaDriveModel1,
+    /// Mega Drive Model 1 (VA3–VA6) warmer 1st-order RC low-pass (~2.84 kHz).
+    MegaDriveModel1Va3,
     /// Mega Drive Model 2 2nd-order Butterworth low-pass filter (~3.39 kHz).
     MegaDriveModel2,
     /// Custom 1st-order RC low-pass filter at `cutoff_hz` (0 disables filtering).
@@ -102,6 +107,9 @@ impl FilterState {
             }
             OutputFilter::MegaDriveModel1 => {
                 self.set_first_order_lowpass(f64::from(MODEL1_CUTOFF_HZ), fs)
+            }
+            OutputFilter::MegaDriveModel1Va3 => {
+                self.set_first_order_lowpass(f64::from(MODEL1_VA3_CUTOFF_HZ), fs)
             }
             OutputFilter::MegaDriveModel2 => {
                 self.set_second_order_butterworth(f64::from(MODEL2_CUTOFF_HZ), fs)

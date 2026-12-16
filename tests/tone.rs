@@ -116,3 +116,139 @@ fn advance_master_clocks_matches_native_ticks_across_arbitrary_splits() {
         (stepped.native_sample_rate_hz() - f64::from(NTSC_MASTER_CLOCK_HZ) / 16.0).abs() < 1e-9
     );
 }
+
+#[test]
+fn unipolar_polarity_enables_period_one_volume_register_pcm() {
+    use sn76489::{OutputPolarity, ResampleMode};
+
+    for variant in [ChipVariant::SegaVdp, ChipVariant::TiSn76489] {
+        for mode in [ResampleMode::BandLimited, ResampleMode::Average] {
+            let mut uni = Sn76489::new(variant)
+                .with_output_polarity(OutputPolarity::Unipolar)
+                .with_resample_mode(mode);
+            set_tone(&mut uni, 0, 1, 0); // period 1: 111.86 kHz ultrasonic carrier
+
+            let mut bi = Sn76489::new(variant)
+                .with_output_polarity(OutputPolarity::Bipolar)
+                .with_resample_mode(mode);
+            set_tone(&mut bi, 0, 1, 0);
+
+            let mut uni_buf = vec![[0.0_f32; 2]; 256];
+            let mut bi_buf = vec![[0.0_f32; 2]; 256];
+            uni.render_stereo_f32(48_000, &mut uni_buf);
+            bi.render_stereo_f32(48_000, &mut bi_buf);
+
+            // Unipolar integrates 0 / +2047 to +1023.5 / 8192 (~0.125), enabling PCM!
+            let uni_mean: f32 =
+                uni_buf[64..].iter().map(|f| f[0]).sum::<f32>() / (uni_buf.len() - 64) as f32;
+            let bi_mean: f32 =
+                bi_buf[64..].iter().map(|f| f[0]).sum::<f32>() / (bi_buf.len() - 64) as f32;
+            assert!(
+                (uni_mean - (2047.0 / 2.0 / 8192.0)).abs() < 0.005,
+                "{variant:?} {mode:?} unipolar mean {uni_mean}"
+            );
+            assert!(
+                bi_mean.abs() < 0.005,
+                "{variant:?} {mode:?} bipolar mean {bi_mean}"
+            );
+
+            // Stepping attenuation downwards steps the carrier mean down by ~2 dB per step.
+            uni.write(0x90 | 6);
+            let mut quiet_buf = vec![[0.0_f32; 2]; 256];
+            uni.render_stereo_f32(48_000, &mut quiet_buf);
+            let quiet_mean: f32 =
+                quiet_buf[64..].iter().map(|f| f[0]).sum::<f32>() / (quiet_buf.len() - 64) as f32;
+            assert!(
+                quiet_mean > 0.02 && quiet_mean < uni_mean * 0.35,
+                "{variant:?} {mode:?} quiet mean {quiet_mean}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ready_pin_timing_and_busy_write_dropping_follow_datasheets() {
+    use sn76489::{READY_MASTER_CLOCKS, SN76494_READY_MASTER_CLOCKS};
+
+    // Standard SN76489 / Sega VDP: 32 master clocks busy per write.
+    let mut psg = Sn76489::new(ChipVariant::SegaVdp).with_drop_writes_while_busy(true);
+    assert!(psg.is_ready());
+    assert_eq!(psg.busy_master_clocks_remaining(), 0);
+
+    psg.write(0x90); // Tone 0 full volume (att = 0)
+    assert!(!psg.is_ready());
+    assert_eq!(psg.busy_master_clocks_remaining(), READY_MASTER_CLOCKS);
+
+    // Write arriving while busy is ignored and does not reload busy_clocks.
+    psg.write(0x9F);
+    assert_eq!(psg.tone_state(0).attenuation, 0);
+    assert_eq!(psg.busy_master_clocks_remaining(), READY_MASTER_CLOCKS);
+
+    psg.advance_master_clocks(31, |_| {});
+    assert!(!psg.is_ready());
+    assert_eq!(psg.busy_master_clocks_remaining(), 1);
+    psg.write(0x9F);
+    assert_eq!(psg.tone_state(0).attenuation, 0);
+
+    psg.advance_master_clocks(1, |_| {});
+    assert!(psg.is_ready());
+    psg.write(0x9F);
+    assert_eq!(psg.tone_state(0).attenuation, 15);
+
+    // TI SN76494 (no /8 prescaler): 4 master clocks busy and /2 tick divider.
+    let mut sn94 = Sn76489::new(ChipVariant::TiSn76494).with_drop_writes_while_busy(true);
+    assert!((sn94.native_sample_rate_hz() - f64::from(NTSC_MASTER_CLOCK_HZ) / 2.0).abs() < 1e-9);
+    sn94.write(0x90);
+    assert_eq!(
+        sn94.busy_master_clocks_remaining(),
+        SN76494_READY_MASTER_CLOCKS
+    );
+    let mut ticks = 0usize;
+    sn94.advance_master_clocks(4, |_| ticks += 1);
+    assert_eq!(ticks, 2, "4 clocks / 2 = 2 native ticks");
+    assert!(sn94.is_ready());
+}
+
+#[test]
+fn batch_native_apis_match_single_tick_bit_for_bit() {
+    use sn76489::OutputPolarity;
+
+    for variant in [
+        ChipVariant::SegaVdp,
+        ChipVariant::SegaGameGear,
+        ChipVariant::TiSn76489,
+        ChipVariant::TiSn76494,
+        ChipVariant::Ncr8496,
+    ] {
+        for polarity in [OutputPolarity::Bipolar, OutputPolarity::Unipolar] {
+            let mut single = Sn76489::new(variant).with_output_polarity(polarity);
+            single.write_stereo(0xD6);
+            set_tone(&mut single, 0, 0, 1);
+            set_tone(&mut single, 1, 23, 2);
+            set_tone(&mut single, 2, 117, 3);
+            single.write(0xE7);
+            single.write(0xF1);
+
+            let mut batch_i32 = single.clone();
+            let mut batch_i16 = single.clone();
+
+            let expected_i32: Vec<[i32; 2]> =
+                (0..1024).map(|_| single.clock_native_sample()).collect();
+            let mut got_i32 = vec![[0i32; 2]; 1024];
+            batch_i32.clock_native_samples(&mut got_i32);
+            assert_eq!(got_i32, expected_i32, "{variant:?} {polarity:?} i32");
+            assert_eq!(
+                batch_i32.busy_master_clocks_remaining(),
+                single.busy_master_clocks_remaining()
+            );
+
+            let mut got_i16 = vec![[0i16; 2]; 1024];
+            batch_i16.clock_samples_i16(&mut got_i16);
+            let expected_i16: Vec<[i16; 2]> = expected_i32
+                .iter()
+                .map(|&[l, r]| [(l * 4) as i16, (r * 4) as i16])
+                .collect();
+            assert_eq!(got_i16, expected_i16, "{variant:?} {polarity:?} i16");
+        }
+    }
+}

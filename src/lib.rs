@@ -1,11 +1,12 @@
-//! A clean-room, `#![no_std]` model of the Texas Instruments SN76489 and
-//! Sega VDP / Game Gear Programmable Sound Generator (PSG).
+//! A clean-room, `#![no_std]` model of the Texas Instruments SN76489 / SN76494,
+//! Sega VDP / Game Gear, and Tandy NCR 8496 Programmable Sound Generators (PSG).
 //!
 //! The chip provides three 10-bit square-wave tone channels and one LFSR
 //! noise channel (periodic or white noise), each with a 4-bit logarithmic
-//! attenuation control (2 dB per step, `0` loudest to `15` silent). The input
-//! master clock is divided by 16 to produce one native tick (~223.72 kHz on
-//! an NTSC Mega Drive / Master System / Game Gear).
+//! attenuation control (2 dB per step, `0` loudest to `15` silent). On standard
+//! SN76489 / Sega VDP / NCR 8496 chips the master clock is divided by 16
+//! (~223.72 kHz on an NTSC Mega Drive / Master System / Game Gear); on the
+//! SN76494 (which omits the `/8` input prescaler) the clock is divided by 2.
 //!
 //! # Quick start
 //!
@@ -25,13 +26,17 @@
 //!
 //! # Sources
 //!
-//! - Texas Instruments *SN76489AN Digital Complex Sound Generator* datasheet:
-//!   register latch/data format, `/16` divider, 10-bit tone period, noise
-//!   rate options and 2 dB/step attenuation.
+//! - Texas Instruments *SN76489AN / SN76494N / SN76496N Digital Complex Sound
+//!   Generator* datasheets: register latch/data format, `/16` vs. `/2` clock
+//!   dividers, 32-clock vs. 4-clock `READY` handshake timing, 10-bit tone
+//!   counters, Tone 2 → Noise clock mux, and 2 dB/step unipolar attenuation.
 //! - Maxim's *SN76489 Notes* (SMS Power!): Sega 16-bit LFSR (`0x0009` taps,
-//!   `0x8000` reset) vs. TI 15-bit LFSR (`0x0003` taps, `0x4000` reset),
+//!   `0x8000` seed) vs. TI 15-bit LFSR (`0x0003` taps, `0x4000` seed),
 //!   period-0 behavior on Sega VDP vs. TI silicon, and Game Gear stereo port
 //!   `$06` (VGM command `$4F`).
+//! - Public Tandy 1000 / VGM hardware specifications for the NCR 8496 PSG:
+//!   16-bit XNOR LFSR (`0x0022` taps, `0x8000` seed), conditional LFSR reset
+//!   on noise mode changes, and inverted output polarity.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -43,10 +48,13 @@ mod readme {}
 mod filter;
 mod inspect;
 mod resample;
+mod resample_blep;
 mod state;
 mod tables;
 
-pub use filter::{DC_BLOCK_CUTOFF_HZ, MODEL1_CUTOFF_HZ, MODEL2_CUTOFF_HZ, OutputFilter};
+pub use filter::{
+    DC_BLOCK_CUTOFF_HZ, MODEL1_CUTOFF_HZ, MODEL1_VA3_CUTOFF_HZ, MODEL2_CUTOFF_HZ, OutputFilter,
+};
 pub use inspect::{NoiseMode, NoiseState, ToneState};
 pub use resample::ResampleMode;
 pub use state::{STATE_SIZE, StateError};
@@ -62,8 +70,21 @@ pub const NTSC_MASTER_CLOCK_HZ: u32 = 3_579_545;
 /// PAL master clock (Mega Drive, Master System): 3.546893 MHz.
 pub const PAL_MASTER_CLOCK_HZ: u32 = 3_546_893;
 
-/// Master clocks per native PSG tick (internal `/16` divider).
+/// Master clocks per native PSG tick on standard SN76489 / Sega VDP / NCR 8496
+/// chips (internal `/16` divider).
 pub const MASTER_CLOCKS_PER_TICK: u32 = 16;
+
+/// Master clocks per native PSG tick on [`ChipVariant::TiSn76494`] (no `/8`
+/// input prescaler: `/2` divider).
+pub const SN76494_MASTER_CLOCKS_PER_TICK: u32 = 2;
+
+/// Master clocks the hardware `READY` pin stays low (busy) after a write on
+/// standard SN76489 / Sega VDP / NCR 8496 chips.
+pub const READY_MASTER_CLOCKS: u32 = 32;
+
+/// Master clocks the hardware `READY` pin stays low (busy) after a write on
+/// [`ChipVariant::TiSn76494`].
+pub const SN76494_READY_MASTER_CLOCKS: u32 = 4;
 
 /// Total number of sound channels (3 tone channels + 1 noise channel).
 pub const CHANNEL_COUNT: usize = 4;
@@ -72,51 +93,117 @@ const ALL_CHANNELS_MASK: u8 = (1 << CHANNEL_COUNT) - 1;
 /// Native-to-i16 scale (`±8188 × 4 = ±32752`, exact match with `f32 × 32768`).
 const I16_SCALE: i32 = 4;
 
-/// Which SN76489 hardware lineage to emulate.
+/// Which SN76489-family hardware lineage to emulate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChipVariant {
     /// Sega VDP integrated PSG (Master System, Mega Drive / Genesis):
-    /// 16-bit LFSR (`0x0009` taps, `0x8000` seed), period `0` holds constant
-    /// `+1` (for volume-register PCM tricks), mono output.
+    /// 16-bit XOR LFSR (`0x0009` taps, `0x8000` seed), period `0` holds
+    /// constant high (for volume-register PCM tricks), `/16` divider,
+    /// 32-clock `READY`, mono output.
     SegaVdp,
     /// Sega Game Gear VDP PSG: identical synthesis to [`ChipVariant::SegaVdp`]
     /// plus the 8-bit stereo panning register ([`Sn76489::write_stereo`]).
     SegaGameGear,
-    /// Original Texas Instruments SN76489 / SN76489AN (ColecoVision, BBC Micro,
-    /// SG-1000, SC-3000): 15-bit LFSR (`0x0003` taps, `0x4000` seed), period
-    /// `0` counts as `1024`, mono output.
+    /// Texas Instruments SN76489A / SN76489AN / SN76496 (ColecoVision, BBC
+    /// Micro, SG-1000, SC-3000, IBM PCjr, Tandy 1000): 15-bit XOR LFSR
+    /// (`0x0003` taps, `0x4000` seed), period `0` counts as `1024`, `/16`
+    /// divider, 32-clock `READY`, mono output.
     TiSn76489,
+    /// Texas Instruments SN76494 / SN76494N (no `/8` input clock prescaler):
+    /// 15-bit XOR LFSR (`0x0003` taps, `0x4000` seed), period `0` counts as
+    /// `1024`, `/2` clock divider, 4-clock `READY`, mono output.
+    TiSn76494,
+    /// Tandy 1000 EX/HX/TX NCR 8496 PSG: 16-bit XNOR LFSR (`0x0022` taps,
+    /// `0x8000` seed), LFSR resets only when the noise mode bit (bit 2)
+    /// changes, inverted output polarity, period `0` counts as `1024`, `/16`
+    /// divider, 32-clock `READY`, mono output.
+    Ncr8496,
 }
 
 impl ChipVariant {
+    /// Master clocks per native tick (`16` for standard chips, `2` for SN76494).
+    #[inline]
+    pub const fn clock_divider(self) -> u32 {
+        match self {
+            ChipVariant::TiSn76494 => SN76494_MASTER_CLOCKS_PER_TICK,
+            ChipVariant::SegaVdp
+            | ChipVariant::SegaGameGear
+            | ChipVariant::TiSn76489
+            | ChipVariant::Ncr8496 => MASTER_CLOCKS_PER_TICK,
+        }
+    }
+
+    /// Master clocks the `READY` line stays busy after a register write
+    /// (`32` for standard chips, `4` for SN76494).
+    #[inline]
+    pub const fn ready_clocks(self) -> u32 {
+        match self {
+            ChipVariant::TiSn76494 => SN76494_READY_MASTER_CLOCKS,
+            ChipVariant::SegaVdp
+            | ChipVariant::SegaGameGear
+            | ChipVariant::TiSn76489
+            | ChipVariant::Ncr8496 => READY_MASTER_CLOCKS,
+        }
+    }
+
     pub(crate) const fn lfsr_seed(self) -> u16 {
         match self {
-            ChipVariant::SegaVdp | ChipVariant::SegaGameGear => 0x8000,
-            ChipVariant::TiSn76489 => 0x4000,
+            ChipVariant::SegaVdp | ChipVariant::SegaGameGear | ChipVariant::Ncr8496 => 0x8000,
+            ChipVariant::TiSn76489 | ChipVariant::TiSn76494 => 0x4000,
         }
     }
 
     const fn lfsr_white_taps(self) -> u16 {
         match self {
             ChipVariant::SegaVdp | ChipVariant::SegaGameGear => 0x0009,
-            ChipVariant::TiSn76489 => 0x0003,
+            ChipVariant::TiSn76489 | ChipVariant::TiSn76494 => 0x0003,
+            ChipVariant::Ncr8496 => 0x0022,
         }
     }
 
     const fn lfsr_shift_top(self) -> u32 {
         match self {
-            ChipVariant::SegaVdp | ChipVariant::SegaGameGear => 15,
-            ChipVariant::TiSn76489 => 14,
+            ChipVariant::SegaVdp | ChipVariant::SegaGameGear | ChipVariant::Ncr8496 => 15,
+            ChipVariant::TiSn76489 | ChipVariant::TiSn76494 => 14,
         }
     }
 
+    const fn lfsr_uses_xnor(self) -> bool {
+        matches!(self, ChipVariant::Ncr8496)
+    }
+
+    const fn lfsr_reset_on_mode_change_only(self) -> bool {
+        matches!(self, ChipVariant::Ncr8496)
+    }
+
+    const fn inverts_output(self) -> bool {
+        matches!(self, ChipVariant::Ncr8496)
+    }
+
     pub(crate) const fn is_15_bit_lfsr(self) -> bool {
-        matches!(self, ChipVariant::TiSn76489)
+        matches!(self, ChipVariant::TiSn76489 | ChipVariant::TiSn76494)
     }
 
     const fn period_zero_is_constant_high(self) -> bool {
         matches!(self, ChipVariant::SegaVdp | ChipVariant::SegaGameGear)
     }
+}
+
+/// Output DAC polarity model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutputPolarity {
+    /// Centered bipolar output (`-level` when low, `+level` when high; default).
+    /// Produces zero DC offset on symmetric square waves and full `±1.0` swing
+    /// without requiring a DC-blocking filter, while still supporting Sega
+    /// `period = 0` volume-register PCM.
+    #[default]
+    Bipolar,
+    /// Hardware-authentic unipolar DAC output (`0` when low, `+level` when
+    /// high). Matches real TI / Sega silicon voltages so ultrasonic
+    /// `period = 1` volume-register PCM averages to `+level / 2` instead of
+    /// cancelling to zero. Pair with [`OutputFilter::DcBlock`] or a console
+    /// analog filter to model the PCB AC-coupling capacitor.
+    Unipolar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,12 +243,6 @@ impl ToneChannel {
             false
         }
     }
-
-    #[inline]
-    fn level(&self) -> i32 {
-        let level = VOLUME_TABLE[usize::from(self.attenuation & 0x0F)];
-        if self.output_high { level } else { -level }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,53 +266,61 @@ impl NoiseChannel {
     }
 
     #[inline]
-    fn reload(&self, tone2_period: u16, variant: ChipVariant) -> u16 {
+    fn fixed_reload(&self) -> u16 {
         match self.control & 0x03 {
             0 => 0x10,
             1 => 0x20,
-            2 => 0x40,
-            _ => {
-                if tone2_period == 0 {
-                    if variant.period_zero_is_constant_high() {
-                        1
-                    } else {
-                        1024
-                    }
-                } else {
-                    tone2_period
-                }
-            }
+            _ => 0x40,
         }
     }
 
     #[inline]
-    fn tick(&mut self, tone2_period: u16, variant: ChipVariant) -> bool {
-        if self.counter <= 1 {
-            self.counter = self.reload(tone2_period, variant);
+    fn shift_lfsr(&mut self, variant: ChipVariant) -> bool {
+        let old_bit = self.lfsr & 1;
+        let feedback = if self.control & 0x04 != 0 {
+            // White noise: XOR (Sega / TI) or XNOR (NCR 8496) parity of tapped bits.
+            let parity = ((self.lfsr & variant.lfsr_white_taps()).count_ones() & 1) as u16;
+            if variant.lfsr_uses_xnor() {
+                parity ^ 1
+            } else {
+                parity
+            }
+        } else {
+            // Periodic noise: recirculate output bit 0.
+            old_bit
+        };
+        self.lfsr = (self.lfsr >> 1) | (feedback << variant.lfsr_shift_top());
+        (self.lfsr & 1) != old_bit
+    }
+
+    #[inline]
+    fn tick(&mut self, tone2_period: u16, tone2_rising: bool, variant: ChipVariant) -> bool {
+        if self.control & 0x03 == 3 {
+            // Rate 3: clocked directly by Tone 2's output rising edge (phase-locked).
+            if variant.period_zero_is_constant_high() && tone2_period == 0 {
+                // On Sega VDP, Tone 2 period 0 clamps its audio output high while
+                // still clocking noise at maximum rate (period 1 -> shift every 2 ticks).
+                self.flip_flop = !self.flip_flop;
+                if self.flip_flop {
+                    return self.shift_lfsr(variant);
+                }
+                return false;
+            }
+            if tone2_rising {
+                return self.shift_lfsr(variant);
+            }
+            false
+        } else if self.counter <= 1 {
+            self.counter = self.fixed_reload();
             self.flip_flop = !self.flip_flop;
             if self.flip_flop {
-                let old_bit = self.lfsr & 1;
-                let feedback = if self.control & 0x04 != 0 {
-                    // White noise: parity of the tapped bits.
-                    ((self.lfsr & variant.lfsr_white_taps()).count_ones() & 1) as u16
-                } else {
-                    // Periodic noise: recirculate bit 0.
-                    old_bit
-                };
-                self.lfsr = (self.lfsr >> 1) | (feedback << variant.lfsr_shift_top());
-                return (self.lfsr & 1) != old_bit;
+                return self.shift_lfsr(variant);
             }
             false
         } else {
             self.counter -= 1;
             false
         }
-    }
-
-    #[inline]
-    fn level(&self) -> i32 {
-        let level = VOLUME_TABLE[usize::from(self.attenuation & 0x0F)];
-        if self.lfsr & 1 != 0 { level } else { -level }
     }
 }
 
@@ -240,16 +329,23 @@ impl NoiseChannel {
 #[derive(Clone, Debug)]
 pub(crate) struct Core {
     pub(crate) variant: ChipVariant,
+    pub(crate) output_polarity: OutputPolarity,
     pub(crate) master_clock_hz: u32,
     pub(crate) master_clock_remainder: u32,
+    /// Remaining master clocks the hardware `READY` pin is low (busy).
+    pub(crate) busy_clocks: u32,
+    /// When true, register writes arriving while `!is_ready()` are dropped.
+    pub(crate) drop_writes_while_busy: bool,
     pub(crate) latched_channel: u8,
     pub(crate) latched_is_volume: bool,
     pub(crate) stereo_mask: u8,
     pub(crate) channel_mute_mask: u8,
     pub(crate) tones: [ToneChannel; 3],
     pub(crate) noise: NoiseChannel,
-    /// Cached summed stereo output, recomputed only when a channel flips or a
-    /// volume/stereo/mute setting changes.
+    /// Per-channel stereo contributions (`[left, right]`) updated incrementally
+    /// in O(1) whenever a channel flips or its attenuation/pan/mute changes.
+    ch_stereo: [[i32; 2]; CHANNEL_COUNT],
+    /// Sum of `ch_stereo`, updated incrementally in O(1).
     cached_stereo: [i32; 2],
 }
 
@@ -257,89 +353,167 @@ impl Core {
     fn power_on(variant: ChipVariant, master_clock_hz: u32) -> Self {
         let mut core = Self {
             variant,
+            output_polarity: OutputPolarity::Bipolar,
             master_clock_hz,
             master_clock_remainder: 0,
+            busy_clocks: 0,
+            drop_writes_while_busy: false,
             latched_channel: 0,
             latched_is_volume: false,
             stereo_mask: 0xFF,
             channel_mute_mask: 0,
             tones: [ToneChannel::default(); 3],
             noise: NoiseChannel::new(variant),
+            ch_stereo: [[0, 0]; CHANNEL_COUNT],
             cached_stereo: [0, 0],
         };
         core.recompute_stereo_cache();
         core
     }
 
+    #[inline]
+    fn channel_level(&self, attenuation: u8, output_high: bool) -> i32 {
+        let level = VOLUME_TABLE[usize::from(attenuation & 0x0F)];
+        let high = output_high ^ self.variant.inverts_output();
+        match self.output_polarity {
+            OutputPolarity::Bipolar => {
+                if high {
+                    level
+                } else {
+                    -level
+                }
+            }
+            OutputPolarity::Unipolar => {
+                if high {
+                    level
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn update_channel_cache(&mut self, ch: usize, raw_level: i32) {
+        let new_pair = if self.channel_mute_mask & (1u8 << ch) != 0 {
+            [0, 0]
+        } else {
+            [
+                if self.stereo_mask & (1u8 << (ch + 4)) != 0 {
+                    raw_level
+                } else {
+                    0
+                },
+                if self.stereo_mask & (1u8 << ch) != 0 {
+                    raw_level
+                } else {
+                    0
+                },
+            ]
+        };
+        let old = self.ch_stereo[ch];
+        self.cached_stereo[0] += new_pair[0] - old[0];
+        self.cached_stereo[1] += new_pair[1] - old[1];
+        self.ch_stereo[ch] = new_pair;
+    }
+
     pub(crate) fn recompute_stereo_cache(&mut self) {
-        let channels = self.current_channels();
+        let raw = [
+            self.channel_level(self.tones[0].attenuation, self.tones[0].output_high),
+            self.channel_level(self.tones[1].attenuation, self.tones[1].output_high),
+            self.channel_level(self.tones[2].attenuation, self.tones[2].output_high),
+            self.channel_level(self.noise.attenuation, self.noise.lfsr & 1 != 0),
+        ];
         let mut sum = [0; 2];
-        for [l, r] in channels {
-            sum[0] += l;
-            sum[1] += r;
+        for (ch, &level) in raw.iter().enumerate() {
+            let pair = if self.channel_mute_mask & (1u8 << ch) != 0 {
+                [0, 0]
+            } else {
+                [
+                    if self.stereo_mask & (1u8 << (ch + 4)) != 0 {
+                        level
+                    } else {
+                        0
+                    },
+                    if self.stereo_mask & (1u8 << ch) != 0 {
+                        level
+                    } else {
+                        0
+                    },
+                ]
+            };
+            self.ch_stereo[ch] = pair;
+            sum[0] += pair[0];
+            sum[1] += pair[1];
         }
         self.cached_stereo = sum;
     }
 
     #[inline]
-    fn current_channels(&self) -> [[i32; 2]; CHANNEL_COUNT] {
-        let raw = [
-            self.tones[0].level(),
-            self.tones[1].level(),
-            self.tones[2].level(),
-            self.noise.level(),
-        ];
-        let mut out = [[0; 2]; CHANNEL_COUNT];
-        for (ch, (&level, slot)) in raw.iter().zip(out.iter_mut()).enumerate() {
-            if self.channel_mute_mask & (1u8 << ch) != 0 {
-                continue;
-            }
-            let left = if self.stereo_mask & (1u8 << (ch + 4)) != 0 {
-                level
-            } else {
-                0
-            };
-            let right = if self.stereo_mask & (1u8 << ch) != 0 {
-                level
-            } else {
-                0
-            };
-            *slot = [left, right];
-        }
-        out
-    }
-
-    #[inline]
-    fn tick_all(&mut self) -> bool {
+    fn tick_all(&mut self) {
         let variant = self.variant;
+        if self.tones[0].tick(variant) {
+            let level = self.channel_level(self.tones[0].attenuation, self.tones[0].output_high);
+            self.update_channel_cache(0, level);
+        }
+        if self.tones[1].tick(variant) {
+            let level = self.channel_level(self.tones[1].attenuation, self.tones[1].output_high);
+            self.update_channel_cache(1, level);
+        }
+        let prev_t2_high = self.tones[2].output_high;
+        let t2_flipped = self.tones[2].tick(variant);
+        if t2_flipped {
+            let level = self.channel_level(self.tones[2].attenuation, self.tones[2].output_high);
+            self.update_channel_cache(2, level);
+        }
+        let tone2_rising = t2_flipped && !prev_t2_high && self.tones[2].output_high;
         let tone2_period = self.tones[2].period;
-        let c0 = self.tones[0].tick(variant);
-        let c1 = self.tones[1].tick(variant);
-        let c2 = self.tones[2].tick(variant);
-        let cn = self.noise.tick(tone2_period, variant);
-        c0 | c1 | c2 | cn
+        if self.noise.tick(tone2_period, tone2_rising, variant) {
+            let level = self.channel_level(self.noise.attenuation, self.noise.lfsr & 1 != 0);
+            self.update_channel_cache(3, level);
+        }
     }
 
     #[inline]
     fn clock_native_channels(&mut self) -> [[i32; 2]; CHANNEL_COUNT] {
-        if self.tick_all() {
-            self.recompute_stereo_cache();
+        if self.busy_clocks != 0 {
+            self.busy_clocks = self
+                .busy_clocks
+                .saturating_sub(self.variant.clock_divider());
         }
-        self.current_channels()
+        self.tick_all();
+        self.ch_stereo
+    }
+
+    #[inline]
+    fn clock_native_sample_inner(&mut self) -> [i32; 2] {
+        self.tick_all();
+        self.cached_stereo
     }
 
     #[inline]
     fn clock_native_sample(&mut self) -> [i32; 2] {
-        if self.tick_all() {
-            self.recompute_stereo_cache();
+        if self.busy_clocks != 0 {
+            self.busy_clocks = self
+                .busy_clocks
+                .saturating_sub(self.variant.clock_divider());
         }
-        self.cached_stereo
+        self.clock_native_sample_inner()
     }
 
     #[inline]
     fn safe_skip_ticks(&self) -> u16 {
         let sega_const = self.variant.period_zero_is_constant_high();
-        let mut min_safe = self.noise.counter.saturating_sub(1);
+        let mut min_safe = if self.noise.control & 0x03 == 3 {
+            if sega_const && self.tones[2].period == 0 {
+                0
+            } else {
+                // Phase-locked to Tone 2's rising edge, so bounded by tones[2] below.
+                u16::MAX
+            }
+        } else {
+            self.noise.counter.saturating_sub(1)
+        };
         for tone in &self.tones {
             let safe = if sega_const && tone.period == 0 {
                 if tone.output_high { u16::MAX } else { 0 }
@@ -354,6 +528,11 @@ impl Core {
 
 impl TickSource for Core {
     #[inline]
+    fn current_stereo(&self) -> [i32; 2] {
+        self.cached_stereo
+    }
+
+    #[inline]
     fn clock_tick(&mut self) -> ([i32; 2], u16) {
         let sample = self.clock_native_sample();
         (sample, self.safe_skip_ticks())
@@ -367,11 +546,17 @@ impl TickSource for Core {
                 tone.counter -= count;
             }
         }
-        self.noise.counter -= count;
+        if self.noise.control & 0x03 != 3 {
+            self.noise.counter -= count;
+        }
+        if self.busy_clocks != 0 {
+            let clocks = u32::from(count).saturating_mul(self.variant.clock_divider());
+            self.busy_clocks = self.busy_clocks.saturating_sub(clocks);
+        }
     }
 }
 
-/// One SN76489 / Sega VDP / Game Gear PSG chip.
+/// One SN76489 / SN76494 / Sega VDP / Game Gear / NCR 8496 PSG chip.
 #[derive(Clone, Debug)]
 pub struct Sn76489 {
     pub(crate) core: Core,
@@ -443,6 +628,56 @@ impl Sn76489 {
         self.output_filter.kind
     }
 
+    /// Selects the DAC output polarity ([`OutputPolarity::Bipolar`] default or
+    /// hardware-authentic [`OutputPolarity::Unipolar`]).
+    #[must_use]
+    pub fn with_output_polarity(mut self, polarity: OutputPolarity) -> Self {
+        self.set_output_polarity(polarity);
+        self
+    }
+
+    /// Changes the DAC output polarity and immediately updates cached levels.
+    pub fn set_output_polarity(&mut self, polarity: OutputPolarity) {
+        if self.core.output_polarity != polarity {
+            self.core.output_polarity = polarity;
+            self.core.recompute_stereo_cache();
+        }
+    }
+
+    /// The active DAC output polarity.
+    pub fn output_polarity(&self) -> OutputPolarity {
+        self.core.output_polarity
+    }
+
+    /// When enabled, register writes via [`Sn76489::write`] arriving while the
+    /// `READY` line is busy (`!is_ready()`) are silently ignored rather than
+    /// applied. Off by default so host VGM players can write back-to-back.
+    #[must_use]
+    pub fn with_drop_writes_while_busy(mut self, drop: bool) -> Self {
+        self.set_drop_writes_while_busy(drop);
+        self
+    }
+
+    /// Toggles strict busy-write dropping.
+    pub fn set_drop_writes_while_busy(&mut self, drop: bool) {
+        self.core.drop_writes_while_busy = drop;
+    }
+
+    /// Whether writes arriving while busy (`!is_ready()`) are dropped.
+    pub fn drop_writes_while_busy(&self) -> bool {
+        self.core.drop_writes_while_busy
+    }
+
+    /// Whether the hardware `READY` pin is high (ready for the next write).
+    pub fn is_ready(&self) -> bool {
+        self.core.busy_clocks == 0
+    }
+
+    /// Remaining master clocks until the `READY` pin returns high (`0` when ready).
+    pub fn busy_master_clocks_remaining(&self) -> u32 {
+        self.core.busy_clocks
+    }
+
     fn power_on(variant: ChipVariant, master_clock_hz: u32) -> Self {
         Self {
             core: Core::power_on(variant, master_clock_hz),
@@ -452,15 +687,19 @@ impl Sn76489 {
     }
 
     /// Returns the chip to its power-on state (silent channels, reset LFSR,
-    /// centered stereo, cleared resampler and filter state). The variant,
-    /// master clock, resample mode, output filter selection and host channel
-    /// mute mask stay.
+    /// centered stereo, ready bus, cleared resampler and filter state). The
+    /// variant, master clock, resample mode, output filter, output polarity,
+    /// busy-drop setting and host channel mute mask stay.
     pub fn reset(&mut self) {
         let mute_mask = self.core.channel_mute_mask;
+        let polarity = self.core.output_polarity;
+        let drop_busy = self.core.drop_writes_while_busy;
         let mode = self.resampler.mode;
         let filter = self.output_filter.kind;
         *self = Self::power_on(self.core.variant, self.core.master_clock_hz);
         self.core.channel_mute_mask = mute_mask;
+        self.core.output_polarity = polarity;
+        self.core.drop_writes_while_busy = drop_busy;
         self.core.recompute_stereo_cache();
         self.resampler = Resampler::new(mode);
         self.output_filter = FilterState::new(filter);
@@ -476,9 +715,9 @@ impl Sn76489 {
         self.core.master_clock_hz
     }
 
-    /// The native tick rate: `master_clock_hz / 16`.
+    /// The native tick rate: `master_clock_hz / variant.clock_divider()`.
     pub fn native_sample_rate_hz(&self) -> f64 {
-        f64::from(self.core.master_clock_hz) / f64::from(MASTER_CLOCKS_PER_TICK)
+        f64::from(self.core.master_clock_hz) / f64::from(self.core.variant.clock_divider())
     }
 
     /// Writes a byte to the PSG register port (VGM command `0x50`, Mega Drive
@@ -488,7 +727,15 @@ impl Sn76489 {
     ///   type `T` (0 = tone/noise, 1 = volume), and writes the low 4 bits.
     /// - Bit 7 clear (`0 X DDDDDD`): writes the upper 6 bits of the latched
     ///   tone period, or the low bits of the latched volume/noise register.
+    ///
+    /// Asserts the `READY` busy window (`32` master clocks, or `4` on
+    /// [`ChipVariant::TiSn76494`]). When [`Sn76489::drop_writes_while_busy`] is
+    /// enabled and `!is_ready()`, the write is ignored.
     pub fn write(&mut self, value: u8) {
+        if self.core.drop_writes_while_busy && self.core.busy_clocks > 0 {
+            return;
+        }
+        self.core.busy_clocks = self.core.variant.ready_clocks();
         if value & 0x80 != 0 {
             self.core.latched_channel = (value >> 5) & 0x03;
             self.core.latched_is_volume = value & 0x10 != 0;
@@ -499,9 +746,7 @@ impl Sn76489 {
                 let tone = &mut self.core.tones[usize::from(self.core.latched_channel)];
                 tone.period = (tone.period & 0x3F0) | u16::from(data);
             } else {
-                self.core.noise.control = data & 0x07;
-                self.core.noise.lfsr = self.core.variant.lfsr_seed();
-                self.core.recompute_stereo_cache();
+                self.write_noise_control(data & 0x07);
             }
         } else {
             let data = value & 0x3F;
@@ -511,21 +756,37 @@ impl Sn76489 {
                 let tone = &mut self.core.tones[usize::from(self.core.latched_channel)];
                 tone.period = (u16::from(data) << 4) | (tone.period & 0x00F);
             } else {
-                self.core.noise.control = data & 0x07;
-                self.core.noise.lfsr = self.core.variant.lfsr_seed();
-                self.core.recompute_stereo_cache();
+                self.write_noise_control(data & 0x07);
             }
+        }
+    }
+
+    fn write_noise_control(&mut self, new_control: u8) {
+        let mode_changed = (self.core.noise.control ^ new_control) & 0x04 != 0;
+        self.core.noise.control = new_control;
+        if !self.core.variant.lfsr_reset_on_mode_change_only() || mode_changed {
+            self.core.noise.lfsr = self.core.variant.lfsr_seed();
+            let level = self
+                .core
+                .channel_level(self.core.noise.attenuation, self.core.noise.lfsr & 1 != 0);
+            self.core.update_channel_cache(3, level);
         }
     }
 
     fn set_attenuation(&mut self, channel: u8, attenuation: u8) {
         let att = attenuation & 0x0F;
-        if channel < 3 {
-            self.core.tones[usize::from(channel)].attenuation = att;
+        let ch = usize::from(channel);
+        if ch < 3 {
+            self.core.tones[ch].attenuation = att;
+            let level = self
+                .core
+                .channel_level(att, self.core.tones[ch].output_high);
+            self.core.update_channel_cache(ch, level);
         } else {
             self.core.noise.attenuation = att;
+            let level = self.core.channel_level(att, self.core.noise.lfsr & 1 != 0);
+            self.core.update_channel_cache(3, level);
         }
-        self.core.recompute_stereo_cache();
     }
 
     /// Writes the Game Gear stereo panning register (port `$06` / VGM `$4F`).
@@ -634,36 +895,53 @@ impl Sn76489 {
         self.core.latched_is_volume
     }
 
-    /// Master clocks accumulated toward the next 16-clock native tick via
+    /// Master clocks accumulated toward the next native tick via
     /// [`Sn76489::advance_master_clocks`].
     pub fn pending_master_clocks(&self) -> u32 {
         self.core.master_clock_remainder
     }
 
-    /// Advances the chip by `clocks` master clock cycles, calling `on_sample`
-    /// with each native stereo sample emitted whenever
-    /// [`MASTER_CLOCKS_PER_TICK`] (16) master clocks elapse.
+    /// Advances the chip by `clocks` master clock cycles, updating `READY`
+    /// timing and calling `on_sample` with each native stereo sample emitted
+    /// whenever `variant.clock_divider()` master clocks elapse.
     pub fn advance_master_clocks(&mut self, clocks: u32, mut on_sample: impl FnMut([i32; 2])) {
+        self.core.busy_clocks = self.core.busy_clocks.saturating_sub(clocks);
+        let div = u64::from(self.core.variant.clock_divider());
         let total = u64::from(self.core.master_clock_remainder) + u64::from(clocks);
-        let ticks = total / u64::from(MASTER_CLOCKS_PER_TICK);
-        self.core.master_clock_remainder = (total % u64::from(MASTER_CLOCKS_PER_TICK)) as u32;
+        let ticks = total / div;
+        self.core.master_clock_remainder = (total % div) as u32;
         for _ in 0..ticks {
-            on_sample(self.core.clock_native_sample());
+            on_sample(self.core.clock_native_sample_inner());
         }
     }
 
-    /// Advances one native tick (16 master clocks) and returns each channel's
-    /// individual `[left, right]` output (range `±2047` per channel). Muted
-    /// channels return `[0, 0]`. Summing the four pairs equals
+    /// Advances one native tick and returns each channel's individual
+    /// `[left, right]` output (range `±2047` per channel). Muted channels
+    /// return `[0, 0]`. Summing the four pairs equals
     /// [`Sn76489::clock_native_sample`].
     pub fn clock_native_channels(&mut self) -> [[i32; 2]; CHANNEL_COUNT] {
         self.core.clock_native_channels()
     }
 
-    /// Advances one native tick (16 master clocks) and returns the summed
-    /// stereo `[left, right]` output in `±8188`.
+    /// Advances one native tick and returns the summed stereo `[left, right]`
+    /// output in `±8188`.
     pub fn clock_native_sample(&mut self) -> [i32; 2] {
         self.core.clock_native_sample()
+    }
+
+    /// Fills `out` with native stereo samples using event-driven run-length
+    /// skipping. Bit-for-bit identical to calling [`Sn76489::clock_native_sample`]
+    /// in a loop.
+    pub fn clock_native_samples(&mut self, mut out: &mut [[i32; 2]]) {
+        while !out.is_empty() {
+            let (sample, safe) = self.core.clock_tick();
+            let run = (1 + usize::from(safe)).min(out.len());
+            if run > 1 {
+                self.core.skip_ticks((run - 1) as u16);
+            }
+            out[..run].fill(sample);
+            out = &mut out[run..];
+        }
     }
 
     /// Advances one native tick and scales [`Sn76489::clock_native_sample`] to
@@ -672,6 +950,25 @@ impl Sn76489 {
         self.clock_native_sample().map(|side| {
             i16::try_from(side * I16_SCALE).expect("four PSG channels times 4 fit 16 bits")
         })
+    }
+
+    /// Fills `out` with native 16-bit PCM stereo samples (`native × 4`) using
+    /// event-driven run-length skipping. Bit-for-bit identical to calling
+    /// [`Sn76489::clock_sample_i16`] in a loop.
+    pub fn clock_samples_i16(&mut self, mut out: &mut [[i16; 2]]) {
+        while !out.is_empty() {
+            let (sample, safe) = self.core.clock_tick();
+            let run = (1 + usize::from(safe)).min(out.len());
+            if run > 1 {
+                self.core.skip_ticks((run - 1) as u16);
+            }
+            let pcm = [
+                (sample[0] * I16_SCALE) as i16,
+                (sample[1] * I16_SCALE) as i16,
+            ];
+            out[..run].fill(pcm);
+            out = &mut out[run..];
+        }
     }
 
     /// Fills `out` with `[left, right]` normalized `f32` frames (`±8192` native
@@ -683,8 +980,9 @@ impl Sn76489 {
     /// Panics when `sample_rate_hz` is 0.
     pub fn render_stereo_f32(&mut self, sample_rate_hz: u32, out: &mut [[f32; 2]]) {
         let master = self.core.master_clock_hz;
+        let div = self.core.variant.clock_divider();
         self.resampler
-            .render_f32(master, sample_rate_hz, out, &mut self.core);
+            .render_f32(master, div, sample_rate_hz, out, &mut self.core);
         self.output_filter.prepare(sample_rate_hz);
         if !self.output_filter.is_bypass() {
             for frame in out {
@@ -701,12 +999,18 @@ impl Sn76489 {
     /// Panics when `sample_rate_hz` is 0.
     pub fn mix_stereo_f32(&mut self, sample_rate_hz: u32, gain: f32, out: &mut [[f32; 2]]) {
         let master = self.core.master_clock_hz;
+        let div = self.core.variant.clock_divider();
         let filter = &mut self.output_filter;
         filter.prepare(sample_rate_hz);
-        self.resampler
-            .mix_f32(master, sample_rate_hz, gain, out, &mut self.core, |frame| {
-                filter.process(frame)
-            });
+        self.resampler.mix_f32(
+            master,
+            div,
+            sample_rate_hz,
+            gain,
+            out,
+            &mut self.core,
+            |frame| filter.process(frame),
+        );
     }
 
     /// Fills `out` with 16-bit stereo PCM frames at `sample_rate_hz`, applying
@@ -717,10 +1021,11 @@ impl Sn76489 {
     /// Panics when `sample_rate_hz` is 0.
     pub fn render_stereo_i16(&mut self, sample_rate_hz: u32, out: &mut [[i16; 2]]) {
         let master = self.core.master_clock_hz;
+        let div = self.core.variant.clock_divider();
         let filter = &mut self.output_filter;
         filter.prepare(sample_rate_hz);
         self.resampler
-            .render_i16(master, sample_rate_hz, out, &mut self.core, |frame| {
+            .render_i16(master, div, sample_rate_hz, out, &mut self.core, |frame| {
                 filter.process(frame)
             });
     }
@@ -733,12 +1038,18 @@ impl Sn76489 {
     /// Panics when `sample_rate_hz` is 0.
     pub fn mix_stereo_i16(&mut self, sample_rate_hz: u32, gain: f32, out: &mut [[i16; 2]]) {
         let master = self.core.master_clock_hz;
+        let div = self.core.variant.clock_divider();
         let filter = &mut self.output_filter;
         filter.prepare(sample_rate_hz);
-        self.resampler
-            .mix_i16(master, sample_rate_hz, gain, out, &mut self.core, |frame| {
-                filter.process(frame)
-            });
+        self.resampler.mix_i16(
+            master,
+            div,
+            sample_rate_hz,
+            gain,
+            out,
+            &mut self.core,
+            |frame| filter.process(frame),
+        );
     }
 
     /// Serializes the complete chip state into a deterministic [`STATE_SIZE`]-byte
@@ -772,9 +1083,12 @@ mod tests {
             ChipVariant::SegaVdp,
             ChipVariant::SegaGameGear,
             ChipVariant::TiSn76489,
+            ChipVariant::TiSn76494,
+            ChipVariant::Ncr8496,
         ] {
             let mut psg = Sn76489::new(variant);
             assert_eq!(psg.stereo_mask(), 0xFF);
+            assert!(psg.is_ready());
             for _ in 0..64 {
                 assert_eq!(psg.clock_native_sample(), [0, 0]);
                 assert_eq!(psg.clock_sample_i16(), [0, 0]);
@@ -823,10 +1137,11 @@ mod tests {
 
     #[test]
     fn event_driven_skip_matches_tick_by_tick_bit_for_bit() {
-        // Verify that Resampler with event-driven skip produces bit-for-bit
-        // identical frames AND chip state as a tick-by-tick source (safe_extra = 0).
         struct NoSkipSource(Core);
         impl TickSource for NoSkipSource {
+            fn current_stereo(&self) -> [i32; 2] {
+                self.0.cached_stereo
+            }
             fn clock_tick(&mut self) -> ([i32; 2], u16) {
                 (self.0.clock_native_sample(), 0)
             }
@@ -837,8 +1152,14 @@ mod tests {
             ChipVariant::SegaVdp,
             ChipVariant::SegaGameGear,
             ChipVariant::TiSn76489,
+            ChipVariant::TiSn76494,
+            ChipVariant::Ncr8496,
         ] {
-            for mode in [ResampleMode::Average, ResampleMode::Nearest] {
+            for mode in [
+                ResampleMode::BandLimited,
+                ResampleMode::Average,
+                ResampleMode::Nearest,
+            ] {
                 for rate in [22_050u32, 44_100, 48_000, 96_000] {
                     let mut fast = Sn76489::new(variant).with_resample_mode(mode);
                     fast.write_stereo(0xD5);
@@ -852,12 +1173,13 @@ mod tests {
 
                     let mut slow_src = NoSkipSource(fast.core.clone());
                     let mut slow_resampler = Resampler::new(mode);
-                    let mut fast_buf = vec![[0.0_f32; 2]; 2048];
-                    let mut slow_buf = vec![[0.0_f32; 2]; 2048];
+                    let mut fast_buf = vec![[0.0_f32; 2]; 1024];
+                    let mut slow_buf = vec![[0.0_f32; 2]; 1024];
 
                     fast.render_stereo_f32(rate, &mut fast_buf);
                     slow_resampler.render_f32(
                         fast.core.master_clock_hz,
+                        variant.clock_divider(),
                         rate,
                         &mut slow_buf,
                         &mut slow_src,
@@ -866,6 +1188,7 @@ mod tests {
                     assert_eq!(fast_buf, slow_buf, "{variant:?} {mode:?} @ {rate}");
                     assert_eq!(fast.core.tones, slow_src.0.tones);
                     assert_eq!(fast.core.noise, slow_src.0.noise);
+                    assert_eq!(fast.core.busy_clocks, slow_src.0.busy_clocks);
                     assert_eq!(fast.resampler, slow_resampler);
                 }
             }

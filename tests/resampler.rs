@@ -23,7 +23,11 @@ fn render_chunks(psg: &mut Sn76489, rate: u32, chunks: &[usize]) -> Vec<[f32; 2]
 
 #[test]
 fn chunk_boundaries_change_nothing() {
-    for mode in [ResampleMode::Average, ResampleMode::Nearest] {
+    for mode in [
+        ResampleMode::BandLimited,
+        ResampleMode::Average,
+        ResampleMode::Nearest,
+    ] {
         for rate in [22_050, 44_100, 48_000, 96_000] {
             let whole = render_chunks(&mut tone_psg(254, mode), rate, &[8000]);
             let sizes = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987];
@@ -40,34 +44,36 @@ fn host_rates_preserve_pitch_and_i16_matches_f32() {
     let period = 254u16;
     let expected_hz = f64::from(NTSC_MASTER_CLOCK_HZ) / (32.0 * f64::from(period));
 
-    for rate in [44_100u32, 48_000] {
-        let mut f32_psg = tone_psg(period, ResampleMode::Average);
-        let mut i16_psg = f32_psg.clone();
-        let mut f32_buf = vec![[0.0_f32; 2]; rate as usize / 2];
-        let mut i16_buf = vec![[0_i16; 2]; rate as usize / 2];
-        f32_psg.render_stereo_f32(rate, &mut f32_buf);
-        i16_psg.render_stereo_i16(rate, &mut i16_buf);
+    for mode in [ResampleMode::BandLimited, ResampleMode::Average] {
+        for rate in [44_100u32, 48_000] {
+            let mut f32_psg = tone_psg(period, mode);
+            let mut i16_psg = f32_psg.clone();
+            let mut f32_buf = vec![[0.0_f32; 2]; rate as usize / 2];
+            let mut i16_buf = vec![[0_i16; 2]; rate as usize / 2];
+            f32_psg.render_stereo_f32(rate, &mut f32_buf);
+            i16_psg.render_stereo_i16(rate, &mut i16_buf);
 
-        // Check i16 matches f32 * 32768 within 1 LSB.
-        for (&f, &s) in f32_buf.iter().zip(&i16_buf) {
-            let want = (f64::from(f[0]) * 32768.0).round() as i16;
-            assert!(s[0].abs_diff(want) <= 1);
-        }
-
-        // Measure frequency via rising zero crossings.
-        let mut crossings = Vec::new();
-        for i in 1..f32_buf.len() {
-            if f32_buf[i - 1][0] <= 0.0 && f32_buf[i][0] > 0.0 {
-                crossings.push(i);
+            // Check i16 matches f32 * 32768 within 1 LSB.
+            for (&f, &s) in f32_buf.iter().zip(&i16_buf) {
+                let want = (f64::from(f[0]) * 32768.0).round() as i16;
+                assert!(s[0].abs_diff(want) <= 1);
             }
+
+            // Measure frequency via rising zero crossings (skip BLEP 16-sample startup).
+            let mut crossings = Vec::new();
+            for i in 32..f32_buf.len() {
+                if f32_buf[i - 1][0] <= 0.0 && f32_buf[i][0] > 0.0 {
+                    crossings.push(i);
+                }
+            }
+            let span = (crossings.last().unwrap() - crossings.first().unwrap()) as f64;
+            let cycles = (crossings.len() - 1) as f64;
+            let measured_hz = cycles * f64::from(rate) / span;
+            assert!(
+                (measured_hz / expected_hz - 1.0).abs() < 0.002,
+                "{mode:?} {rate} Hz: measured {measured_hz:.2} vs {expected_hz:.2}"
+            );
         }
-        let span = (crossings.last().unwrap() - crossings.first().unwrap()) as f64;
-        let cycles = (crossings.len() - 1) as f64;
-        let measured_hz = cycles * f64::from(rate) / span;
-        assert!(
-            (measured_hz / expected_hz - 1.0).abs() < 0.002,
-            "{rate} Hz: measured {measured_hz:.2} vs {expected_hz:.2}"
-        );
     }
 }
 
@@ -99,14 +105,20 @@ fn output_filters_are_chunk_independent_and_block_dc_or_high_frequencies() {
     };
     let dry = peak_of(OutputFilter::None);
     let md1 = peak_of(OutputFilter::MegaDriveModel1);
+    let va3 = peak_of(OutputFilter::MegaDriveModel1Va3);
     let md2 = peak_of(OutputFilter::MegaDriveModel2);
     assert!(md1 < dry * 0.6, "MD1 {md1} vs dry {dry}");
+    assert!(va3 < md1, "MD1 VA3 {va3} warmer than MD1 {md1}");
     assert!(md2 < md1 * 0.6, "MD2 {md2} vs MD1 {md1}");
 }
 
 #[test]
 fn mix_stereo_f32_and_i16_add_into_existing_buffers() {
-    for mode in [ResampleMode::Average, ResampleMode::Nearest] {
+    for mode in [
+        ResampleMode::BandLimited,
+        ResampleMode::Average,
+        ResampleMode::Nearest,
+    ] {
         let mut ref_psg = tone_psg(254, mode).with_output_filter(OutputFilter::MegaDriveModel1);
         let mut mix_psg = ref_psg.clone();
         let mut ref_f32 = vec![[0.0_f32; 2]; 512];

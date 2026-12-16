@@ -2,6 +2,22 @@
 
 All notable changes to `sn76489` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- `ResampleMode::BandLimited` (now default): event-driven 64-phase (16,384 interpolated sub-phases), 16-tap Blackman-windowed-sinc BLEP resampler (`src/resample_blep.rs`) with exact `i64` zero-drift integration (>70 dB alias rejection, flat passband, sub-tick register write tracking, zero heap allocation).
+- `OutputPolarity` (`Bipolar` default, `Unipolar` real-silicon `0..+level` DAC enabling ultrasonic `period = 1` volume-register PCM playback), configured via `with_output_polarity` / `set_output_polarity` / `output_polarity`.
+- Hardware `READY` pin timing (`READY_MASTER_CLOCKS = 32`, `SN76494_READY_MASTER_CLOCKS = 4`, `is_ready()`, `busy_master_clocks_remaining()`) and optional strict write-dropping while busy (`with_drop_writes_while_busy`).
+- Additional hardware variants: `ChipVariant::TiSn76494` (`/2` divider, 4-clock `READY`) and `ChipVariant::Ncr8496` (Tandy 1000 EX/HX/TX: 16-bit XNOR `0x0022` LFSR, conditional mode-change reset, inverted polarity).
+- True hardware Tone 2 → Noise clock phase coupling when noise rate is `3` (`$E3`/`$E7`).
+- Run-length batch native APIs (`clock_native_samples`, `clock_samples_i16`) and `OutputFilter::MegaDriveModel1Va3` (`MODEL1_VA3_CUTOFF_HZ = 2_840`) for full API parity with `opn2`.
+- Version 3 save-state snapshots (`STATE_SIZE = 649`) preserving BLEP state, polarity, `READY` timing, and new chip/filter variants with strict bounds validation.
+
+### Performance & Efficiency
+- O(1) incremental per-channel stereo cache updates on flips and attenuation writes (avoiding 4-channel recomputation on every toggle).
+- Zero-division fast path in `Resampler` inner loops when `safe_extra == 0` or `remaining <= denom`.
+- Event-driven run-length `slice::fill` in `clock_native_samples` / `clock_samples_i16` (~6,800× realtime).
+
 ## [0.1.0] - 2026-12-16
 
 ### Added
