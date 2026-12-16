@@ -1,11 +1,14 @@
 //! Save-state round-trip fidelity and atomic error handling.
 
-use sn76489::{ChipVariant, PAL_MASTER_CLOCK_HZ, ResampleMode, STATE_SIZE, Sn76489, StateError};
+use sn76489::{
+    ChipVariant, OutputFilter, PAL_MASTER_CLOCK_HZ, ResampleMode, STATE_SIZE, Sn76489, StateError,
+};
 
 fn active_psg(variant: ChipVariant, mode: ResampleMode) -> Sn76489 {
     let mut psg = Sn76489::new(variant)
         .with_master_clock(PAL_MASTER_CLOCK_HZ)
-        .with_resample_mode(mode);
+        .with_resample_mode(mode)
+        .with_output_filter(OutputFilter::MegaDriveModel2);
     psg.set_channel_mute_mask(0b0010);
     psg.write_stereo(0xE7);
     for (ch, period, att) in [(0u8, 123u16, 1u8), (1, 245, 3), (2, 77, 2)] {
@@ -96,4 +99,66 @@ fn load_state_rejects_corrupt_buffers_atomically() {
     ));
 
     assert_eq!(psg.save_state(), good);
+}
+
+#[test]
+fn fuzz_corrupt_snapshots_and_random_writes_never_panic() {
+    let mut seed = 0xCAFE_BABEu32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+
+    let base = active_psg(ChipVariant::SegaGameGear, ResampleMode::Average);
+    let valid = base.save_state();
+    let mut probe = base.clone();
+
+    // Flip bits across every byte offset of a valid snapshot.
+    for offset in 0..STATE_SIZE {
+        let mut mutated = valid;
+        mutated[offset] ^= 0xFF;
+        if probe.load_state(&mutated).is_ok() {
+            let mut out = [[0.0_f32; 2]; 16];
+            probe.render_stereo_f32(48_000, &mut out);
+            assert!(out.iter().all(|[l, r]| l.is_finite() && r.is_finite()));
+        }
+    }
+
+    // Random garbage buffers of varying lengths.
+    let mut guard = base.clone();
+    for len in [0usize, 1, 4, 8, STATE_SIZE - 1, STATE_SIZE, STATE_SIZE + 1] {
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = (next() & 0xFF) as u8;
+        }
+        let _ = guard.load_state(&buf);
+    }
+
+    // Random register write storm + rendering + save/load round-trips.
+    let mut psg = Sn76489::new(ChipVariant::SegaGameGear).with_output_filter(OutputFilter::DcBlock);
+    let mut f32_buf = [[0.0_f32; 2]; 32];
+    let mut i16_buf = [[0_i16; 2]; 32];
+    for step in 0..500 {
+        for _ in 0..8 {
+            psg.write((next() & 0xFF) as u8);
+            if next() & 3 == 0 {
+                psg.write_stereo((next() & 0xFF) as u8);
+            }
+        }
+        psg.advance_master_clocks(next() % 128, |_| {});
+        if step % 2 == 0 {
+            psg.render_stereo_f32(48_000, &mut f32_buf);
+            assert!(f32_buf.iter().all(|[l, r]| l.is_finite() && r.is_finite()));
+        } else {
+            psg.render_stereo_i16(44_100, &mut i16_buf);
+        }
+        if step % 50 == 0 {
+            let snap = psg.save_state();
+            let mut clone = Sn76489::new(ChipVariant::SegaVdp);
+            clone.load_state(&snap).expect("fresh snapshot valid");
+            assert_eq!(clone.save_state(), snap);
+        }
+    }
 }

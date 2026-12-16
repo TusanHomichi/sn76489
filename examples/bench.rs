@@ -1,6 +1,6 @@
 //! Measure native and 48 kHz resampled SN76489 PSG throughput.
 
-use sn76489::{ChipVariant, ResampleMode, Sn76489};
+use sn76489::{ChipVariant, OutputFilter, ResampleMode, Sn76489};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -44,10 +44,29 @@ fn main() {
     }
     let avg_x = f64::from(seconds) / start.elapsed().as_secs_f64();
 
+    let mut filtered =
+        busy_psg(ResampleMode::Average).with_output_filter(OutputFilter::MegaDriveModel1);
+    let mut buf60 = vec![[0.0_f32; 2]; 800];
+    let start = Instant::now();
+    let mut done = 0;
+    let mut tick = 0u32;
+    while done < total {
+        let n = (total - done).min(buf60.len());
+        let p = 100 + ((tick * 17) & 0xFF) as u16;
+        filtered.write(0x80 | (p & 0x0F) as u8);
+        filtered.write((p >> 4) as u8);
+        filtered.render_stereo_f32(48_000, &mut buf60[..n]);
+        facc += f64::from(buf60[n - 1][0]);
+        done += n;
+        tick += 1;
+    }
+    let filt_x = f64::from(seconds) / start.elapsed().as_secs_f64();
+
     black_box((acc, facc));
     println!("sn76489 throughput ({seconds}s busy 4-channel patch):");
-    println!("  clock_native_sample (~223.7kHz): {native_x:6.1}x realtime");
-    println!("  render_stereo_f32 Average 48k:   {avg_x:6.1}x realtime");
+    println!("  clock_native_sample (~223.7kHz):            {native_x:6.1}x realtime");
+    println!("  render_stereo_f32 Average 48k:              {avg_x:6.1}x realtime");
+    println!("  render_stereo_f32 Average+MD1 48k (60Hz wr):{filt_x:6.1}x realtime");
 }
 
 #[cfg(test)]

@@ -2,16 +2,18 @@
 
 use core::fmt;
 
+use crate::filter::{FilterState, OutputFilter};
 use crate::resample::{ResampleMode, Resampler};
 use crate::{
-    ALL_CHANNELS_MASK, ChipVariant, MASTER_CLOCKS_PER_TICK, NoiseChannel, Sn76489, ToneChannel,
+    ALL_CHANNELS_MASK, ChipVariant, Core, MASTER_CLOCKS_PER_TICK, NoiseChannel, Sn76489,
+    ToneChannel,
 };
 
 const MAGIC: [u8; 4] = *b"PSG1";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 /// Exact byte length of a serialized [`Sn76489`] snapshot.
-pub const STATE_SIZE: usize = 81;
+pub const STATE_SIZE: usize = 108;
 
 /// Error returned when saving to a wrong-sized slice or loading a corrupt
 /// snapshot.
@@ -85,6 +87,10 @@ impl<'a> Writer<'a> {
         self.pos += 8;
     }
 
+    fn f64(&mut self, value: f64) {
+        self.u64(value.to_bits());
+    }
+
     fn bytes(&mut self, slice: &[u8]) {
         let end = self.pos + slice.len();
         self.buf[self.pos..end].copy_from_slice(slice);
@@ -144,6 +150,14 @@ impl<'a> Reader<'a> {
         u64::from_le_bytes(bytes)
     }
 
+    fn f64(&mut self, field: &'static str) -> Result<f64, StateError> {
+        let v = f64::from_bits(self.u64());
+        if !v.is_finite() {
+            return Err(StateError::InvalidData(field));
+        }
+        Ok(v)
+    }
+
     fn magic(&mut self) -> [u8; 4] {
         let b = [
             self.buf[self.pos],
@@ -163,11 +177,12 @@ pub(crate) fn save_into(chip: &Sn76489, out: &mut [u8]) -> Result<(), StateError
             actual: out.len(),
         });
     }
+    let core = &chip.core;
     let mut w = Writer::new(out);
     // Header: 8 bytes
     w.bytes(&MAGIC);
     w.u16(VERSION);
-    let variant_tag = match chip.variant {
+    let variant_tag = match core.variant {
         ChipVariant::SegaVdp => 0,
         ChipVariant::SegaGameGear => 1,
         ChipVariant::TiSn76489 => 2,
@@ -176,15 +191,15 @@ pub(crate) fn save_into(chip: &Sn76489, out: &mut [u8]) -> Result<(), StateError
     w.u8(0);
 
     // Globals: 12 bytes
-    w.u32(chip.master_clock_hz);
-    w.u32(chip.master_clock_remainder);
-    w.u8(chip.latched_channel);
-    w.bool(chip.latched_is_volume);
-    w.u8(chip.stereo_mask);
-    w.u8(chip.channel_mute_mask);
+    w.u32(core.master_clock_hz);
+    w.u32(core.master_clock_remainder);
+    w.u8(core.latched_channel);
+    w.bool(core.latched_is_volume);
+    w.u8(core.stereo_mask);
+    w.u8(core.channel_mute_mask);
 
     // 3 Tone channels: 3 * 6 = 18 bytes
-    for tone in &chip.tones {
+    for tone in &core.tones {
         w.u16(tone.period);
         w.u16(tone.counter);
         w.u8(tone.attenuation);
@@ -192,11 +207,11 @@ pub(crate) fn save_into(chip: &Sn76489, out: &mut [u8]) -> Result<(), StateError
     }
 
     // Noise channel: 8 bytes
-    w.u8(chip.noise.control);
-    w.u16(chip.noise.counter);
-    w.u8(chip.noise.attenuation);
-    w.bool(chip.noise.flip_flop);
-    w.u16(chip.noise.lfsr);
+    w.u8(core.noise.control);
+    w.u16(core.noise.counter);
+    w.u8(core.noise.attenuation);
+    w.bool(core.noise.flip_flop);
+    w.u16(core.noise.lfsr);
     w.u8(0);
 
     // Resampler: 1 + 4 + 8 + 8 = 21 bytes
@@ -210,8 +225,24 @@ pub(crate) fn save_into(chip: &Sn76489, out: &mut [u8]) -> Result<(), StateError
     w.i32(chip.resampler.current[1]);
     w.u64(chip.resampler.remaining);
 
-    // Reserved trailer (future fields / alignment): 14 bytes -> total 81 bytes
-    w.bytes(&[0u8; 14]);
+    // Output filter: 1 + 4 + 4 + 16 + 16 = 41 bytes -> total 108 bytes
+    let (filter_tag, filter_cutoff) = match chip.output_filter.kind {
+        OutputFilter::None => (0u8, 0u32),
+        OutputFilter::DcBlock => (1, 0),
+        OutputFilter::MegaDriveModel1 => (2, 0),
+        OutputFilter::MegaDriveModel2 => (3, 0),
+        OutputFilter::LowPass { cutoff_hz } => (4, cutoff_hz),
+    };
+    w.u8(filter_tag);
+    w.u32(filter_cutoff);
+    w.u32(chip.output_filter.rate_hz);
+    for &z in &chip.output_filter.z1 {
+        w.f64(z);
+    }
+    for &z in &chip.output_filter.z2 {
+        w.f64(z);
+    }
+
     debug_assert_eq!(w.pos, STATE_SIZE);
     Ok(())
 }
@@ -284,8 +315,8 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
     if control > 7 || counter > 1024 || attenuation > 15 {
         return Err(StateError::InvalidData("noise channel out of range"));
     }
-    if variant == ChipVariant::TiSn76489 && lfsr > 0x7FFF {
-        return Err(StateError::InvalidData("TI 15-bit LFSR out of range"));
+    if variant.is_15_bit_lfsr() && lfsr > 0x7FFF {
+        return Err(StateError::InvalidData("15-bit LFSR out of range"));
     }
     let noise = NoiseChannel {
         control,
@@ -318,11 +349,30 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
         remaining,
     };
 
-    // Skip reserved trailer
-    r.pos += 14;
+    let filter_tag = r.u8();
+    let filter_cutoff = r.u32();
+    let filter_kind = match filter_tag {
+        0 => OutputFilter::None,
+        1 => OutputFilter::DcBlock,
+        2 => OutputFilter::MegaDriveModel1,
+        3 => OutputFilter::MegaDriveModel2,
+        4 => OutputFilter::LowPass {
+            cutoff_hz: filter_cutoff,
+        },
+        _ => return Err(StateError::InvalidData("output filter kind")),
+    };
+    let filter_rate = r.u32();
+    let z1 = [r.f64("filter.z1[0]")?, r.f64("filter.z1[1]")?];
+    let z2 = [r.f64("filter.z2[0]")?, r.f64("filter.z2[1]")?];
+    let mut output_filter = FilterState::new(filter_kind);
+    output_filter.rate_hz = filter_rate;
+    output_filter.z1 = z1;
+    output_filter.z2 = z2;
+    output_filter.recompute_coefficients();
+
     debug_assert_eq!(r.pos, STATE_SIZE);
 
-    Ok(Sn76489 {
+    let mut core = Core {
         variant,
         master_clock_hz,
         master_clock_remainder,
@@ -336,6 +386,13 @@ pub(crate) fn load(data: &[u8]) -> Result<Sn76489, StateError> {
         channel_mute_mask,
         tones,
         noise,
+        cached_stereo: [0, 0],
+    };
+    core.recompute_stereo_cache();
+
+    Ok(Sn76489 {
+        core,
         resampler,
+        output_filter,
     })
 }

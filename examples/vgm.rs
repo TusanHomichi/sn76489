@@ -4,10 +4,11 @@
 //! Usage:
 //! ```sh
 //! cargo run --release --example vgm -- input.vgm output.wav \
-//!     [--sega|--gg|--ti] [--rate 48000] [--loops 1] [--fade 0]
+//!     [--sega|--gg|--ti] [--filter none|dc-block|md1|md2|lp:<hz>] \
+//!     [--rate 48000] [--loops 1] [--fade 0]
 //! ```
 
-use sn76489::{ChipVariant, NTSC_MASTER_CLOCK_HZ, Sn76489};
+use sn76489::{ChipVariant, NTSC_MASTER_CLOCK_HZ, OutputFilter, Sn76489};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 
@@ -61,12 +62,15 @@ fn parse_header(data: &[u8]) -> Result<VgmHeader, &'static str> {
 fn render_vgm(
     data: &[u8],
     variant: ChipVariant,
+    output_filter: OutputFilter,
     output_rate_hz: u32,
     loops: u32,
     fade_seconds: f64,
 ) -> Result<Vec<[i16; 2]>, &'static str> {
     let header = parse_header(data)?;
-    let mut psg = Sn76489::new(variant).with_master_clock(header.psg_clock);
+    let mut psg = Sn76489::new(variant)
+        .with_master_clock(header.psg_clock)
+        .with_output_filter(output_filter);
     let mut frames: Vec<[i16; 2]> = Vec::new();
     let mut wait_rem: u64 = 0;
     let mut pos = header.data_offset;
@@ -174,10 +178,30 @@ fn write_wav(path: &str, rate_hz: u32, frames: &[[i16; 2]]) -> io::Result<()> {
     out.flush()
 }
 
+fn parse_filter(spec: &str) -> Result<OutputFilter, io::Error> {
+    match spec {
+        "none" => Ok(OutputFilter::None),
+        "dc-block" => Ok(OutputFilter::DcBlock),
+        "md1" => Ok(OutputFilter::MegaDriveModel1),
+        "md2" => Ok(OutputFilter::MegaDriveModel2),
+        other => {
+            if let Some(hz) = other.strip_prefix("lp:")
+                && let Ok(cutoff_hz) = hz.parse::<u32>()
+            {
+                return Ok(OutputFilter::LowPass { cutoff_hz });
+            }
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid --filter (expected none, dc-block, md1, md2, or lp:<hz>)",
+            ))
+        }
+    }
+}
+
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: vgm <input.vgm> <output.wav> [--sega|--gg|--ti] [--rate <hz>] [--loops <n>] [--fade <secs>]",
+        "usage: vgm <input.vgm> <output.wav> [--sega|--gg|--ti] [--filter none|dc-block|md1|md2|lp:<hz>] [--rate <hz>] [--loops <n>] [--fade <secs>]",
     )
 }
 
@@ -186,6 +210,7 @@ fn main() -> io::Result<()> {
     let mut input = None;
     let mut output = None;
     let mut variant = ChipVariant::SegaVdp;
+    let mut output_filter = OutputFilter::None;
     let mut rate_hz = 48_000u32;
     let mut loops = 1u32;
     let mut fade = 0.0_f64;
@@ -195,6 +220,10 @@ fn main() -> io::Result<()> {
             "--sega" => variant = ChipVariant::SegaVdp,
             "--gg" => variant = ChipVariant::SegaGameGear,
             "--ti" => variant = ChipVariant::TiSn76489,
+            "--filter" => {
+                let spec = args.next().ok_or_else(usage)?;
+                output_filter = parse_filter(&spec)?;
+            }
             "--rate" => {
                 rate_hz = args
                     .next()
@@ -235,7 +264,7 @@ fn main() -> io::Result<()> {
         return Err(usage());
     };
     let data = fs::read(&input)?;
-    let frames = render_vgm(&data, variant, rate_hz, loops, fade)
+    let frames = render_vgm(&data, variant, output_filter, rate_hz, loops, fade)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     write_wav(&output, rate_hz, &frames)
 }
@@ -254,7 +283,15 @@ mod tests {
         // Pan tone 0 left only (0x10), set period 254, full volume, wait 1 frame.
         vgm.extend_from_slice(&[0x4F, 0x10, 0x50, 0x8E, 0x50, 0x0F, 0x50, 0x90, 0x62, 0x66]);
 
-        let frames = render_vgm(&vgm, ChipVariant::SegaGameGear, 48_000, 1, 0.0).expect("ok");
+        let frames = render_vgm(
+            &vgm,
+            ChipVariant::SegaGameGear,
+            OutputFilter::None,
+            48_000,
+            1,
+            0.0,
+        )
+        .expect("ok");
         assert!(frames.len() >= 700);
         assert!(frames.iter().any(|&[l, _]| l.abs() > 2000));
         assert!(frames.iter().all(|&[_, r]| r == 0), "panned left only");
